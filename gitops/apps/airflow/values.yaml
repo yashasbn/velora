@@ -89,6 +89,15 @@ workers:
   replicas: 0   # Not used with KubernetesExecutor
 
 # ---------------------------------------------------------------------------
+# Triggerer — the chart defaults to a StatefulSet with a 100Gi logs PVC, which
+# wastes disk locally and keeps Argo CD OutOfSync (volumeClaimTemplates drift).
+# Without persistence it runs as a Deployment that logs to an emptyDir.
+# ---------------------------------------------------------------------------
+triggerer:
+  persistence:
+    enabled: false
+
+# ---------------------------------------------------------------------------
 # Logs — local PVC (replace with S3/MinIO in a real deployment)
 # ---------------------------------------------------------------------------
 logs:
