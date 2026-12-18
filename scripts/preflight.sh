@@ -130,10 +130,38 @@ else
   if [[ -z "$busy" ]]; then ok "Kind host ports free (30080 30081 30090 30091 30300)"
   else bad "Ports already in use:${busy}"; hint "Stop whatever is listening (lsof -i :PORT) or delete an old cluster: kind delete cluster --name $CLUSTER"; fi
 fi
-busy=""
-for p in 8080 8081 3000 9001 9090; do port_in_use "$p" && busy="$busy $p"; done
-if [[ -z "$busy" ]]; then ok "Dashboard ports free (8080 8081 3000 9001 9090)"
-else warn "Dashboard ports in use:${busy} — 'make ui' port-forwards for those services will fail"; fi
+PF_PIDS_FILE=/tmp/velora-pf-pids
+listener_pids() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null
+  elif command -v ss >/dev/null 2>&1; then
+    ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2
+  fi
+}
+# A port is ours only if every listener is a kubectl port-forward started by
+# scripts/port-forward.sh (its parent is recorded in $PF_PIDS_FILE). Unknown owners fail.
+owned_by_velora_ui() {
+  local pids pid ppid
+  [[ -s "$PF_PIDS_FILE" ]] || return 1
+  pids="$(listener_pids "$1" | sort -u)"
+  [[ -n "$pids" ]] || return 1
+  for pid in $pids; do
+    ps -o args= -p "$pid" 2>/dev/null | grep -q 'kubectl.*port-forward' || return 1
+    ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    grep -qx "$ppid" "$PF_PIDS_FILE" || return 1
+  done
+}
+busy=""; ours=""
+for p in 8080 8081 3000 9000 9001 9090; do
+  if port_in_use "$p"; then
+    if owned_by_velora_ui "$p"; then ours="$ours $p"; else busy="$busy $p"; fi
+  fi
+done
+if [[ -n "$busy" ]]; then
+  bad "Dashboard ports in use by another program:${busy}"
+  hint "Free them before continuing ('make ui' needs them): lsof -nP -iTCP:PORT -sTCP:LISTEN  (Linux/WSL2: ss -ltnp 'sport = :PORT')"
+elif [[ -n "$ours" ]]; then ok "Dashboard ports held by Velora's own 'make ui' port-forwards:${ours}"
+else ok "Dashboard ports free (8080 8081 3000 9000 9001 9090)"; fi
 
 echo ""
 if [[ $FAILS -gt 0 ]]; then

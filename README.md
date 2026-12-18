@@ -115,7 +115,7 @@ make up          # creates the cluster and deploys everything (~15–30 min the 
 make e2e         # proves a pipeline really runs and a failure is really diagnosed
 ```
 
-`make preflight` stops with an exact fix for anything that would break the install. The most common one is low inotify limits, which make Kind worker nodes fail to join; fix it with `make fix-inotify` (it must be re-run after Docker or the VM restarts).
+`make preflight` stops with an exact fix for anything that would break the install. The most common one is low inotify limits, which make Kind worker nodes fail to join; fix it with `make fix-inotify` (it must be re-run after Docker or the VM restarts). It also fails if another program is using a dashboard port (8080, 8081, 3000, 9000, 9001, 9090); ports held by Velora's own `make ui` are fine, so re-running `make up` is safe.
 
 `make up` runs these steps, each of which can also be run on its own:
 

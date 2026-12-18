@@ -50,7 +50,12 @@ pf() {
 cleanup() {
   if [[ -f /tmp/velora-pf-pids ]]; then
     info "Stopping port-forwards..."
-    while read -r pid; do kill "$pid" 2>/dev/null || true; done < /tmp/velora-pf-pids
+    while read -r pid; do
+      # Collect the kubectl children first; they would otherwise be orphaned and keep the ports.
+      children="$(pgrep -P "$pid" 2>/dev/null || true)"
+      kill "$pid" 2>/dev/null || true
+      for child in $children; do kill "$child" 2>/dev/null || true; done
+    done < /tmp/velora-pf-pids
     rm -f /tmp/velora-pf-pids
   fi
 }
