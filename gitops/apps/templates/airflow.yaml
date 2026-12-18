@@ -1,6 +1,7 @@
 # ArgoCD Application: Apache Airflow
 # Managed by the velora-apps App-of-Apps.
-# ArgoCD syncs this against gitops/apps/airflow/
+# ArgoCD syncs the upstream chart with gitops/apps/airflow/values.yaml and
+# the Velora manifests in gitops/apps/airflow/manifests/.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -19,9 +20,13 @@ spec:
         releaseName: airflow
         valueFiles:
           - $values/gitops/apps/airflow/values.yaml
-    - repoURL: https://github.com/yashasbn/velora.git
-      targetRevision: main
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.revision }}
       ref: values
+    # Velora DAG factory and the RBAC it needs to discover DataPipelines.
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.revision }}
+      path: gitops/apps/airflow/manifests
 
   destination:
     server: https://kubernetes.default.svc

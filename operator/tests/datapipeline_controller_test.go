@@ -27,12 +27,15 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	vv1 "github.com/yashasbn/velora/api/v1alpha1"
+	fakeairflow "github.com/yashasbn/velora/internal/airflow"
 )
 
 // Timeout and polling interval for Eventually/Consistently blocks.
@@ -230,6 +233,72 @@ var _ = Describe("DataPipeline Controller", func() {
 				return cj.Spec.Schedule
 			}, timeout, interval).Should(Equal("30 3 * * *"))
 		})
+
+		It("should update retry and resource settings without a schedule change", func() {
+			createSecret("test-secret-job-settings", "default")
+			dp := newPipeline("test-job-settings", "test-bucket-job-settings", "test-secret-job-settings")
+			Expect(k8sClient.Create(ctx, dp)).Should(Succeed())
+
+			cronKey := types.NamespacedName{Name: dp.Name + "-pipeline-cron", Namespace: dp.Namespace}
+			cj := &batchv1.CronJob{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, cronKey, cj)
+			}, timeout, interval).Should(Succeed())
+			suspend := true
+			automount := false
+			cj.Spec.Suspend = &suspend
+			cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken = &automount
+			cj.Spec.JobTemplate.Spec.Template.Labels["team"] = "data"
+			Expect(k8sClient.Update(ctx, cj)).Should(Succeed())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(dp), dp)).Should(Succeed())
+			dp.Spec.Retries = 5
+			dp.Spec.Resources = vv1.ResourceSpec{CPU: "250m", Memory: "256Mi"}
+			Expect(k8sClient.Update(ctx, dp)).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				cj := &batchv1.CronJob{}
+				g.Expect(k8sClient.Get(ctx, cronKey, cj)).To(Succeed())
+				g.Expect(cj.Spec.JobTemplate.Spec.BackoffLimit).To(HaveValue(Equal(int32(5))))
+				requests := cj.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Resources.Requests
+				g.Expect(requests.Cpu().Cmp(resource.MustParse("250m"))).To(BeZero())
+				g.Expect(requests.Memory().Cmp(resource.MustParse("256Mi"))).To(BeZero())
+				g.Expect(cj.Spec.Suspend).To(HaveValue(BeTrue()))
+				g.Expect(cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+				g.Expect(cj.Spec.JobTemplate.Spec.Template.Labels).To(HaveKeyWithValue("team", "data"))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should report invalid resource settings without replacing the existing CronJob", func() {
+			createSecret("test-secret-invalid-resources", "default")
+			dp := newPipeline("test-invalid-resources", "test-bucket-invalid-resources", "test-secret-invalid-resources")
+			Expect(k8sClient.Create(ctx, dp)).Should(Succeed())
+			pipelineKey := client.ObjectKeyFromObject(dp)
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, pipelineKey, dp)).To(Succeed())
+				g.Expect(dp.Status.Phase).To(Equal(vv1.PhaseReady))
+			}, timeout, interval).Should(Succeed())
+
+			dp.Spec.Resources.CPU = "invalid"
+			Expect(k8sClient.Update(ctx, dp)).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				updated := &vv1.DataPipeline{}
+				g.Expect(k8sClient.Get(ctx, pipelineKey, updated)).To(Succeed())
+				g.Expect(updated.Status.Phase).To(Equal(vv1.PhaseFailed))
+				synced := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionDAGSynced)
+				g.Expect(synced).NotTo(BeNil())
+				g.Expect(synced.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(synced.Message).To(ContainSubstring("spec.resources.cpu"))
+			}, timeout, interval).Should(Succeed())
+
+			cj := &batchv1.CronJob{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name: dp.Name + "-pipeline-cron", Namespace: dp.Namespace,
+			}, cj)).Should(Succeed())
+			requests := cj.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Resources.Requests
+			Expect(requests.Cpu().Cmp(resource.MustParse("100m"))).To(BeZero())
+		})
 	})
 
 	// -------------------------------------------------------------------------
@@ -263,6 +332,53 @@ var _ = Describe("DataPipeline Controller", func() {
 
 	// -------------------------------------------------------------------------
 	Describe("Deleting a DataPipeline", func() {
+		It("should leave unrelated resources with matching names unchanged", func() {
+			createSecret("test-secret-name-conflict", "default")
+			dp := newPipeline("test-name-conflict", "test-bucket-name-conflict", "test-secret-name-conflict")
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: dp.Name + "-pipeline-config", Namespace: dp.Namespace},
+				Data:       map[string]string{"unrelated": "configuration"},
+			}
+			cj := &batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: dp.Name + "-pipeline-cron", Namespace: dp.Namespace},
+				Spec: batchv1.CronJobSpec{
+					Schedule: "0 1 * * *",
+					JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+							RestartPolicy: corev1.RestartPolicyNever,
+							Containers:    []corev1.Container{{Name: "unrelated", Image: "busybox"}},
+						}},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, cm)).Should(Succeed())
+			Expect(k8sClient.Create(ctx, cj)).Should(Succeed())
+			cmVersion, cjVersion := cm.ResourceVersion, cj.ResourceVersion
+			Expect(k8sClient.Create(ctx, dp)).Should(Succeed())
+
+			pipelineKey := client.ObjectKeyFromObject(dp)
+			Eventually(func(g Gomega) {
+				updated := &vv1.DataPipeline{}
+				g.Expect(k8sClient.Get(ctx, pipelineKey, updated)).To(Succeed())
+				g.Expect(updated.Status.Phase).To(Equal(vv1.PhaseFailed))
+				ready := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionReady)
+				g.Expect(ready).NotTo(BeNil())
+				g.Expect(ready.Message).To(ContainSubstring("ConfigMap"))
+				synced := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionDAGSynced)
+				g.Expect(synced).NotTo(BeNil())
+				g.Expect(synced.Message).To(ContainSubstring("CronJob"))
+			}, timeout, interval).Should(Succeed())
+
+			Expect(k8sClient.Delete(ctx, dp)).Should(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, pipelineKey, &vv1.DataPipeline{}))
+			}, timeout, interval).Should(BeTrue())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cm), cm)).Should(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cj), cj)).Should(Succeed())
+			Expect(cm.ResourceVersion).To(Equal(cmVersion))
+			Expect(cj.ResourceVersion).To(Equal(cjVersion))
+		})
+
 		It("should clean up CronJob and ConfigMap when the pipeline is deleted", func() {
 			createSecret("test-secret-delete", "default")
 			dp := newPipeline("test-deletion", "test-bucket-del", "test-secret-delete")
@@ -349,6 +465,98 @@ var _ = Describe("DataPipeline Controller", func() {
 			cond := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionBucketCreated)
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		})
+	})
+
+	// -------------------------------------------------------------------------
+	Describe("Airflow run tracking", func() {
+		It("should reflect failed and successful runs and reset the failure summary", func() {
+			createSecret("test-secret-runs", "default")
+			dp := newPipeline("test-run-tracking", "test-bucket-runs", "test-secret-runs")
+			Expect(k8sClient.Create(ctx, dp)).Should(Succeed())
+			key := types.NamespacedName{Name: dp.Name, Namespace: "default"}
+
+			Eventually(func(g Gomega) {
+				updated := &vv1.DataPipeline{}
+				g.Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+				g.Expect(updated.Status.Phase).To(Equal(vv1.PhaseReady))
+				g.Expect(updated.Status.LastRunID).To(BeEmpty())
+			}, timeout, interval).Should(Succeed())
+
+			// Annotating the pipeline triggers a reconcile without waiting for the requeue.
+			poke := func(value string) {
+				Eventually(func() error {
+					current := &vv1.DataPipeline{}
+					if err := k8sClient.Get(ctx, key, current); err != nil {
+						return err
+					}
+					if current.Annotations == nil {
+						current.Annotations = map[string]string{}
+					}
+					current.Annotations["test/poke"] = value
+					return k8sClient.Update(ctx, current)
+				}, timeout, interval).Should(Succeed())
+			}
+
+			started := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+			fakeAirflow.SetRun("test_run_tracking", &fakeairflow.DAGRun{
+				DAGID: "test_run_tracking", DagRunID: "run-1", State: "failed", StartDate: &started,
+			})
+			poke("failed")
+
+			Eventually(func(g Gomega) {
+				updated := &vv1.DataPipeline{}
+				g.Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+				g.Expect(updated.Status.Phase).To(Equal(vv1.PhaseFailed))
+				g.Expect(updated.Status.LastRunID).To(Equal("run-1"))
+				g.Expect(updated.Status.LastRun).NotTo(BeNil())
+				cond := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionLastRunSucceeded)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				ready := meta.FindStatusCondition(updated.Status.Conditions, vv1.ConditionReady)
+				g.Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			}, timeout, interval).Should(Succeed())
+
+			// Simulate the summarizer writing a summary for the failure.
+			Eventually(func() error {
+				current := &vv1.DataPipeline{}
+				if err := k8sClient.Get(ctx, key, current); err != nil {
+					return err
+				}
+				current.Status.FailureSummary = "summary for run-1"
+				return k8sClient.Status().Update(ctx, current)
+			}, timeout, interval).Should(Succeed())
+
+			ended := time.Now().UTC().Truncate(time.Second)
+			fakeAirflow.SetRun("test_run_tracking", &fakeairflow.DAGRun{
+				DAGID: "test_run_tracking", DagRunID: "run-2", State: "success", StartDate: &started, EndDate: &ended,
+			})
+			poke("success")
+
+			Eventually(func(g Gomega) {
+				updated := &vv1.DataPipeline{}
+				g.Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+				g.Expect(updated.Status.Phase).To(Equal(vv1.PhaseReady))
+				g.Expect(updated.Status.LastRunID).To(Equal("run-2"))
+				g.Expect(updated.Status.LastRunState).To(Equal("success"))
+				g.Expect(updated.Status.FailureSummary).To(BeEmpty())
+				g.Expect(updated.Status.LastSuccessfulRun).NotTo(BeNil())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should keep the pipeline Ready when Airflow is unreachable", func() {
+			createSecret("test-secret-airflow-down", "default")
+			fakeAirflow.StatusError = fmt.Errorf("connection refused")
+			DeferCleanup(func() { fakeAirflow.StatusError = nil })
+
+			dp := newPipeline("test-airflow-down", "test-bucket-airflow-down", "test-secret-airflow-down")
+			Expect(k8sClient.Create(ctx, dp)).Should(Succeed())
+
+			Eventually(func() string {
+				updated := &vv1.DataPipeline{}
+				_ = k8sClient.Get(ctx, types.NamespacedName{Name: dp.Name, Namespace: "default"}, updated)
+				return updated.Status.Phase
+			}, timeout, interval).Should(Equal(vv1.PhaseReady))
 		})
 	})
 })

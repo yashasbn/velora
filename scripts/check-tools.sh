@@ -29,21 +29,26 @@ OK_TOOLS=()
 FAIL_TOOLS=()
 
 # Helper function to check a CLI tool
-# Usage: check_tool <tool_name> <command_binary> <version_cmd> [custom_hint]
+# Usage: check_tool <tool_name> <command_binary> [version_args...]
 check_tool() {
   local name="$1"
   local bin="$2"
-  local ver_cmd="$3"
-  local hint="${4:-Missing from PATH}"
+  shift 2
 
   if ! command -v "$bin" &>/dev/null; then
-    echo -e "  ${RED}✘${NC}  ${BOLD}${name}${NC}: ${RED}NOT OK${NC} ${DIM}(${hint})${NC}"
-    FAIL_TOOLS+=("${name} (${hint})")
+    echo -e "  ${RED}✘${NC}  ${BOLD}${name}${NC}: ${RED}NOT OK${NC} ${DIM}(missing from PATH)${NC}"
+    FAIL_TOOLS+=("${name} (missing from PATH)")
     return
   fi
 
   local version_info
-  version_info=$(eval "$ver_cmd" 2>/dev/null | head -n1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  if ! version_info=$("$bin" "$@" 2>&1); then
+    echo -e "  ${RED}✘${NC}  ${BOLD}${name}${NC}: ${RED}NOT OK${NC} ${DIM}(version check failed)${NC}"
+    printf '    %s\n' "$version_info"
+    FAIL_TOOLS+=("${name} (version check failed)")
+    return
+  fi
+  version_info=$(head -n1 <<< "$version_info")
 
   echo -e "  ${GREEN}✔${NC}  ${BOLD}${name}${NC}: ${GREEN}OK${NC} ${DIM}(${version_info})${NC}"
   OK_TOOLS+=("${name}")
@@ -63,19 +68,19 @@ else
 fi
 
 # 2. kind CLI
-check_tool "kind" "kind" "kind version"
+check_tool "kind" "kind" version
 
 # 3. kubectl CLI
-check_tool "kubectl" "kubectl" "kubectl version --client 2>/dev/null | grep -i 'Client Version' || kubectl version --client -o yaml 2>/dev/null | grep 'gitVersion:' | head -n1"
+check_tool "kubectl" "kubectl" version --client
 
 # 4. Helm CLI
-check_tool "helm" "helm" "helm version --short 2>/dev/null || helm version --template '{{.Version}}'"
+check_tool "helm" "helm" version --short
 
 # 5. Terraform CLI
-check_tool "terraform" "terraform" "terraform version | head -n1"
+check_tool "terraform" "terraform" version
 
 # 6. Go compiler
-check_tool "go" "go" "go version"
+check_tool "go" "go" version
 
 # -----------------------------------------------------------------------------
 # Final Summary Message

@@ -31,10 +31,30 @@ server:
     limits:
       cpu: 500m
       memory: 256Mi
+  # Laptops are often CPU-contended during the first sync; the chart's 1s probe
+  # timeout makes the pod restart in a loop instead of finishing its work.
+  livenessProbe:
+    timeoutSeconds: 10
+    periodSeconds: 20
+    failureThreshold: 6
+  readinessProbe:
+    timeoutSeconds: 10
+    periodSeconds: 20
+    failureThreshold: 6
 
 ## Reduce replicas for local kind cluster
 repoServer:
   replicas: 1
+  # Laptops are often CPU-contended during the first sync; the chart's 1s probe
+  # timeout makes the pod restart in a loop instead of finishing its work.
+  livenessProbe:
+    timeoutSeconds: 10
+    periodSeconds: 20
+    failureThreshold: 6
+  readinessProbe:
+    timeoutSeconds: 10
+    periodSeconds: 20
+    failureThreshold: 6
   resources:
     requests:
       cpu: 50m

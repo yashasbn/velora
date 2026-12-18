@@ -33,6 +33,10 @@ const (
 	// ConditionDAGSynced is True when the Airflow DAG has been registered and
 	// the CronJob is up to date.
 	ConditionDAGSynced = "DAGSynced"
+
+	// ConditionLastRunSucceeded reflects the result of the most recent
+	// Airflow run.
+	ConditionLastRunSucceeded = "LastRunSucceeded"
 )
 
 // Phase constants for DataPipelineStatus.Phase.
@@ -56,6 +60,8 @@ const (
 	EventReasonSecretMissing = "SecretMissing"
 	EventReasonCleanedUp     = "CleanedUp"
 	EventReasonReconciling   = "Reconciling"
+	EventReasonRunFailed     = "RunFailed"
+	EventReasonRunSucceeded  = "RunSucceeded"
 )
 
 // +kubebuilder:object:root=true
@@ -228,6 +234,15 @@ type DataPipelineStatus struct {
 	// LastRun is the timestamp of the most recent pipeline execution (any result).
 	// +optional
 	LastRun *metav1.Time `json:"lastRun,omitempty"`
+
+	// LastRunID is the Airflow run ID of the most recent execution.
+	// +optional
+	LastRunID string `json:"lastRunID,omitempty"`
+
+	// LastRunState is the Airflow state of the most recent execution,
+	// such as queued, running, success, or failed.
+	// +optional
+	LastRunState string `json:"lastRunState,omitempty"`
 
 	// LastSuccessfulRun is the timestamp of the most recent successful execution.
 	// +optional

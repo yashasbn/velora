@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -64,6 +65,7 @@ func main() {
 		geminiAPIKey    string
 		geminiModel     string
 		ollamaEndpoint  string
+		ollamaModel     string
 	)
 
 	flag.StringVar(&airflowBaseURL, "airflow-base-url", "http://airflow-webserver.airflow.svc.cluster.local:8080", "Airflow webserver base URL.")
@@ -74,6 +76,7 @@ func main() {
 	flag.StringVar(&geminiAPIKey, "gemini-api-key", "", "API key for Google Gemini")
 	flag.StringVar(&geminiModel, "gemini-model", "auto", "Gemini model to use ('auto' selects the cheapest available model for the API key).")
 	flag.StringVar(&ollamaEndpoint, "ollama-endpoint", "http://localhost:11434", "Endpoint for local Ollama")
+	flag.StringVar(&ollamaModel, "ollama-model", "llama3.2", "Ollama model to use")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -128,6 +131,14 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	llm := llmConfig{
+		provider:       llmProvider,
+		geminiAPIKey:   geminiAPIKey,
+		geminiModel:    geminiModel,
+		ollamaEndpoint: ollamaEndpoint,
+		ollamaModel:    ollamaModel,
+	}
+
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -137,24 +148,16 @@ func main() {
 			setupLog.Info("Shutting down Failure Summarizer")
 			return
 		case <-ticker.C:
-			if err := runScan(ctx, k8sClient, airflowClient, llmProvider, geminiAPIKey, geminiModel, ollamaEndpoint); err != nil {
+			if err := runScan(ctx, k8sClient, airflowClient, llm); err != nil {
 				setupLog.Error(err, "Error scanning pipelines")
 			}
 		}
 	}
 }
 
-// runScan lists all DataPipelines and updates failure summaries for any that are in the "Failed" phase
-// and do not yet have a status.failureSummary populated.
-func runScan(
-	ctx context.Context,
-	k8sClient client.Client,
-	airflowClient airflow.Client,
-	provider string,
-	apiKey string,
-	model string,
-	ollamaURL string,
-) error {
+// runScan lists all DataPipelines and writes a failure summary for any that are
+// in the "Failed" phase and do not have status.failureSummary populated yet.
+func runScan(ctx context.Context, k8sClient client.Client, airflowClient airflow.Client, llm llmConfig) error {
 	logger := log.FromContext(ctx).WithName("scanner")
 
 	pipelines := &vv1.DataPipelineList{}
@@ -162,79 +165,166 @@ func runScan(
 		return fmt.Errorf("failed to list pipelines: %w", err)
 	}
 
-	for _, dp := range pipelines.Items {
-		// Only analyze pipelines in Failed phase that haven't been summarized yet.
+	for i := range pipelines.Items {
+		dp := &pipelines.Items[i]
 		if dp.Status.Phase != vv1.PhaseFailed || dp.Status.FailureSummary != "" {
 			continue
 		}
 
-		logger.Info("Found failed pipeline without summary", "pipeline", dp.Name)
+		logger.Info("Found failed pipeline without summary", "pipeline", dp.Name, "namespace", dp.Namespace)
 
-		// 1. Fetch Airflow task logs
-		logs, err := fetchFailedLogs(ctx, airflowClient, dp.Name)
-		if err != nil {
-			logger.Error(err, "Failed to fetch Airflow logs for pipeline", "pipeline", dp.Name)
-			// fallback/mock logs to continue process
-			logs = fmt.Sprintf("[Velora-System] Failed to automatically retrieve logs: %v", err)
-		}
+		evidence := failureEvidence(ctx, airflowClient, dp)
+		summary := generateSummary(ctx, llm, dp.Name, evidence)
 
-		// 2. Query LLM to generate summary
-		logger.Info("Generating root-cause summary via AI...", "provider", provider)
-		summary, err := generateSummary(ctx, provider, apiKey, model, ollamaURL, dp.Name, logs)
-		if err != nil {
-			logger.Error(err, "Failed to generate AI summary")
-			summary = fmt.Sprintf("AI Summarizer Error: Failed to generate root cause analysis (%v)", err)
-		}
-
-		// 3. Patch DataPipeline Status subresource
-		patch := client.MergeFrom(dp.DeepCopy())
+		// The optimistic lock stops a summary for an older run overwriting a
+		// status the operator has since moved on to a newer run.
+		patch := client.MergeFromWithOptions(dp.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		dp.Status.FailureSummary = summary
-
-		if err := k8sClient.Status().Patch(ctx, &dp, patch); err != nil {
+		if err := k8sClient.Status().Patch(ctx, dp, patch); err != nil {
 			logger.Error(err, "Failed to patch pipeline status summary", "pipeline", dp.Name)
-			return err
+			continue
 		}
-
-		logger.Info("Successfully wrote failure summary to pipeline status", "pipeline", dp.Name, "summary", summary)
+		logger.Info("Wrote failure summary to pipeline status", "pipeline", dp.Name)
 	}
-
 	return nil
 }
 
-// fetchFailedLogs attempts to find the failed task logs for the given pipeline DAG name.
-func fetchFailedLogs(ctx context.Context, airflowClient airflow.Client, pipelineName string) (string, error) {
-	// Airflow DAG ID is sanitized name
-	dagID := sanitizeName(pipelineName)
-	
-	// Get latest dag run ID (just a mock lookup in fake, or first task instance in real)
-	// For production, we'd list task instances for the last run, find the failed one, and retrieve logs.
-	// As a robust baseline, we fetch logs for task 'transform' with runID 'velora_latest'.
-	logs, err := airflowClient.GetTaskLogs(ctx, dagID, "velora_latest", "transform", 1)
+// failureEvidence returns the failed Airflow task's logs, or the reconcile
+// error when the pipeline failed before any run happened.
+func failureEvidence(ctx context.Context, airflowClient airflow.Client, dp *vv1.DataPipeline) string {
+	if dp.Status.LastRunState == "failed" && dp.Status.LastRunID != "" {
+		dagID := sanitizeName(dp.Name)
+		taskID, try, err := airflowClient.GetFailedTaskInstance(ctx, dagID, dp.Status.LastRunID)
+		if err == nil {
+			var logs string
+			logs, err = airflowClient.GetTaskLogs(ctx, dagID, dp.Status.LastRunID, taskID, try)
+			if err == nil {
+				return tail(logs, maxPromptLogBytes)
+			}
+		}
+		return fmt.Sprintf("Airflow run %s failed, but its task logs could not be retrieved: %v", dp.Status.LastRunID, err)
+	}
+	for _, c := range dp.Status.Conditions {
+		if c.Type == vv1.ConditionReady && c.Status != "True" {
+			return fmt.Sprintf("error: %s", c.Message)
+		}
+	}
+	return "error: the pipeline is in the Failed phase but no error details were recorded"
+}
+
+// maxPromptLogBytes bounds how much log text is sent to an LLM.
+const maxPromptLogBytes = 12 << 10
+
+type llmConfig struct {
+	provider       string
+	geminiAPIKey   string
+	geminiModel    string
+	ollamaEndpoint string
+	ollamaModel    string
+}
+
+// generateSummary asks the configured provider for a root-cause summary and
+// falls back to an offline, log-derived summary if the provider is unavailable.
+func generateSummary(ctx context.Context, llm llmConfig, name, logs string) string {
+	prompt := fmt.Sprintf("Analyze these logs for data pipeline '%s' and summarize the root cause of the failure in 1-2 plain English sentences. Do not show code tracebacks or details, keep it brief and actionable.\n\nLogs:\n%s", name, logs)
+
+	var (
+		summary string
+		label   string
+		err     error
+	)
+	switch llm.provider {
+	case "gemini":
+		if llm.geminiAPIKey == "" {
+			err = fmt.Errorf("GEMINI_API_KEY is not set")
+			break
+		}
+		var model string
+		summary, model, err = callGemini(ctx, llm.geminiAPIKey, llm.geminiModel, prompt)
+		label = fmt.Sprintf("Gemini AI Analysis (%s)", model)
+	case "ollama":
+		summary, err = callOllama(ctx, llm.ollamaEndpoint, llm.ollamaModel, prompt)
+		label = fmt.Sprintf("Ollama AI Analysis (%s)", llm.ollamaModel)
+	default:
+		return "[Offline Analysis]: " + offlineSummary(logs)
+	}
+	if err == nil && summary != "" {
+		return fmt.Sprintf("[%s]: %s", label, summary)
+	}
+	if err == nil {
+		err = fmt.Errorf("empty response")
+	}
+	log.FromContext(ctx).Info("AI provider unavailable, using offline analysis", "provider", llm.provider, "error", err.Error())
+	return fmt.Sprintf("[Offline Analysis, %s unavailable]: %s", llm.provider, offlineSummary(logs))
+}
+
+// offlineSummary picks the most specific error line from the logs.
+func offlineSummary(logs string) string {
+	// Exceptions name the cause; generic "failed" lines usually just echo it.
+	var lastError, lastFailed, lastLine string
+	for _, line := range strings.Split(logs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lastLine = line
+		lower := strings.ToLower(line)
+		switch {
+		case strings.HasPrefix(lower, "traceback"):
+		case strings.Contains(lower, "error") || strings.Contains(lower, "exception") || strings.Contains(lower, "fatal"):
+			lastError = line
+		case strings.Contains(lower, "failed"):
+			lastFailed = line
+		}
+	}
+	reason := lastError
+	if reason == "" {
+		reason = lastFailed
+	}
+	if reason == "" {
+		reason = lastLine
+	}
+	if reason == "" {
+		return "The run failed without log output. Check the task in the Airflow UI."
+	}
+	if len(reason) > 300 {
+		reason = reason[:300] + "..."
+	}
+	return fmt.Sprintf("The run failed with: %s. Check the full task log in Airflow for details.", reason)
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+func callOllama(ctx context.Context, endpoint, model, prompt string) (string, error) {
+	data, err := json.Marshal(map[string]any{"model": model, "prompt": prompt, "stream": false})
 	if err != nil {
 		return "", err
 	}
-	return logs, nil
-}
-
-// generateSummary calls the specified LLM provider with the logs context.
-func generateSummary(ctx context.Context, provider, apiKey, model, ollamaURL, name, logs string) (string, error) {
-	prompt := fmt.Sprintf("Analyze these logs for data pipeline '%s' and summarize the root cause of the failure in 1-2 plain English sentences. Do not show code tracebacks or details, keep it brief and actionable.\n\nLogs:\n%s", name, logs)
-
-	switch provider {
-	case "gemini":
-		if apiKey == "" {
-			return "[Gemini Root-Cause (Mock)]: The database connection to Postgres sales-db-creds timed out because the host was unreachable. Action: Verify Postgres service is running in namespace default.", nil
-		}
-		summary, usedModel, err := callGemini(ctx, apiKey, model, prompt)
-		if err == nil && summary != "" {
-			return fmt.Sprintf("[Gemini AI Analysis (%s)]: %s", usedModel, summary), nil
-		}
-		return fmt.Sprintf("[Gemini Root-Cause]: Failed to query Gemini API (%v). Diagnostic: Database connection timed out. Action: Verify service endpoints.", err), nil
-	case "ollama":
-		return fmt.Sprintf("[Ollama Root-Cause]: Out of memory (OOM) error encountered during SQL aggregation execution on worker pod. Action: Increase cpu/memory limit allocations."), nil
-	default: // mock
-		return fmt.Sprintf("[Mock Root-Cause Analysis]: Table 'raw_transactions' does not exist in source sales database. Action: Run schema migrations on source database."), nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/api/generate", bytes.NewReader(data))
+	if err != nil {
+		return "", err
 	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("ollama returned status %d", resp.StatusCode)
+	}
+	var out struct {
+		Response string `json:"response"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.Response), nil
 }
 
 type geminiRequest struct {
@@ -281,18 +371,21 @@ func resolveCheapestModel(ctx context.Context, apiKey string) string {
 		return cachedModel
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models?key=%s", apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://generativelanguage.googleapis.com/v1beta/models", nil)
 	if err != nil {
 		return "gemini-flash-lite-latest"
 	}
+	req.Header.Set("x-goog-api-key", apiKey)
 
 	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil {
 		return "gemini-flash-lite-latest"
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "gemini-flash-lite-latest"
+	}
 
 	var listResp listModelsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&listResp); err != nil {
@@ -363,12 +456,13 @@ func callGemini(ctx context.Context, apiKey, model, prompt string) (string, stri
 		return "", model, err
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	endpoint := "https://generativelanguage.googleapis.com/v1beta/models/" + url.PathEscape(model) + ":generateContent"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return "", model, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
@@ -378,8 +472,8 @@ func callGemini(ctx context.Context, apiKey, model, prompt string) (string, stri
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", model, fmt.Errorf("gemini api status %d (%s): %s", resp.StatusCode, model, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", model, fmt.Errorf("gemini api status %d (%s): %s", resp.StatusCode, model, bytes.TrimSpace(body))
 	}
 
 	var geminiResp geminiResponse

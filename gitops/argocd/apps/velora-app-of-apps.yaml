@@ -1,9 +1,10 @@
 # App-of-Apps root Application
-# This single CR, once applied to the cluster, tells ArgoCD to watch
-# gitops/apps/ and auto-sync every sub-application found there.
+# This single CR tells ArgoCD to render the gitops/apps/ chart and auto-sync
+# every child Application it contains.
 #
-# Apply this once manually after bootstrapping ArgoCD:
-#   kubectl apply -f gitops/argocd/apps/velora-app-of-apps.yaml
+# scripts/install-argocd.sh applies it with repoURL and revision taken from
+# GITHUB_REPO and VELORA_GIT_REVISION, so every child Application deploys the
+# same Git revision.
 #
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -17,10 +18,13 @@ spec:
   project: default
 
   source:
-    # TODO: Replace with your actual GitHub repo URL before bootstrapping
     repoURL: https://github.com/yashasbn/velora.git
     targetRevision: main
     path: gitops/apps
+    helm:
+      valuesObject:
+        repoURL: https://github.com/yashasbn/velora.git
+        revision: main
 
   destination:
     server: https://kubernetes.default.svc

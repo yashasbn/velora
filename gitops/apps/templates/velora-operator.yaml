@@ -10,8 +10,8 @@ spec:
   project: default
 
   source:
-    repoURL: https://github.com/yashasbn/velora.git
-    targetRevision: main
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.revision }}
     path: helm/velora-operator
     helm:
       releaseName: velora-operator

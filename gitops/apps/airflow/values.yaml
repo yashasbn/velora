@@ -8,7 +8,7 @@
 #   /api/v1/dags/{dag_id}/dagRuns — not by writing Python files.
 # - useHelmHooks: false on both jobs (required for ArgoCD compatibility).
 # - Minimal resources tuned for a 3-node kind cluster.
-# - Git-sync disabled — DAGs are managed programmatically via the REST API.
+# - Git-sync disabled — DAGs come from the velora-dags ConfigMap.
 
 defaultAirflowRepository: apache/airflow
 defaultAirflowTag: "2.9.3"
@@ -62,10 +62,7 @@ webserver:
       - name: airflow-ui
         port: 8080
         nodePort: 30081
-  # Enable the REST API (Airflow 2.x)
-  webserverConfig: |
-    from airflow.www.security import AirflowSecurityManager
-    AUTH_ROLE_PUBLIC = 'Admin'  # Allow unauthenticated access for local dev only
+  # Every UI and REST API caller must authenticate; there is no anonymous role.
   defaultUser:
     enabled: true
     role: Admin
@@ -100,16 +97,26 @@ logs:
 
 # ---------------------------------------------------------------------------
 # DAG configuration
-# The Velora operator does NOT write DAG files into a shared volume.
-# Instead it triggers runs via the REST API. We ship a single "wrapper" DAG
-# that reads its task config from the pipeline ConfigMap at runtime.
+# A single DAG factory (gitops/apps/airflow/manifests/velora_pipelines.py)
+# creates one DAG per DataPipeline. It is mounted from the velora-dags
+# ConfigMap into the scheduler and every task pod. The CronJob created by the
+# Velora operator triggers runs through the REST API.
 # ---------------------------------------------------------------------------
 dags:
   persistence:
-    enabled: true
-    size: 1Gi
+    enabled: false
   gitSync:
-    enabled: false   # Operator manages DAG runs via REST API
+    enabled: false
+
+volumes:
+  - name: velora-dags
+    configMap:
+      name: velora-dags
+volumeMounts:
+  - name: velora-dags
+    mountPath: /opt/airflow/dags/velora_pipelines.py
+    subPath: velora_pipelines.py
+    readOnly: true
 
 # ---------------------------------------------------------------------------
 # Environment variables passed to all Airflow components

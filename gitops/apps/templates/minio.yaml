@@ -18,8 +18,8 @@ spec:
         releaseName: minio
         valueFiles:
           - $values/gitops/apps/minio/values.yaml
-    - repoURL: https://github.com/yashasbn/velora.git
-      targetRevision: main
+    - repoURL: {{ .Values.repoURL }}
+      targetRevision: {{ .Values.revision }}
       ref: values
 
   destination:

@@ -293,6 +293,14 @@ spec:
                   execution (any result).
                 format: date-time
                 type: string
+              lastRunID:
+                description: LastRunID is the Airflow run ID of the most recent
+                  execution.
+                type: string
+              lastRunState:
+                description: LastRunState is the Airflow state of the most recent
+                  execution, such as queued, running, success, or failed.
+                type: string
               lastSuccessfulRun:
                 description: LastSuccessfulRun is the timestamp of the most recent
                   successful execution.
