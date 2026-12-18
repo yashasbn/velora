@@ -389,6 +389,7 @@ make images
 | `run ... ended in state 'failed'` for `daily-sales-etl` | The task pod could not reach Postgres or MinIO, or the image could not start | `kubectl get datapipeline daily-sales-etl -o jsonpath='{.status.failureSummary}'`, then `make samples` |
 | `Timed out ... waiting for ... run` | The cluster is too slow to schedule the task pod | See Issue 13; raise the timeout with `E2E_RUN_TIMEOUT=1800 make e2e` |
 | `Summarizer did not write a failureSummary` | The summarizer is not running or cannot reach Airflow | `kubectl -n velora-system logs deploy/velora-summarizer` |
+| `failureSummary does not mention the real error` (summary says `Could not read served logs`) | Airflow cannot upload task logs to MinIO, so the log is lost when the task pod is deleted | See Issue 18 |
 
 ---
 
@@ -399,3 +400,20 @@ The repository is cloned under `/mnt/c/...`, so every file access crosses the Wi
 
 **Fix**  
 Clone inside the WSL2 filesystem (for example `~/velora`) and run all commands from the Ubuntu terminal.
+
+---
+
+### ❌ Issue 18: Airflow task logs show `Could not read served logs` / clusters installed before remote logging
+
+**Root Cause**  
+Each Airflow task runs in a pod that is deleted when it finishes, so its logs must be uploaded to `s3://velora-logs/airflow` in MinIO. This needs the `velora-airflow-logs` Secrets (created by `scripts/install-argocd.sh`) and the matching MinIO user (created by the MinIO chart). Clusters installed before this change have neither, and still have the MinIO chart's default `console` admin user with a publicly known password.
+
+**Fix**
+```bash
+VELORA_GIT_REVISION=<your-branch> ./scripts/install-argocd.sh   # creates the Secrets; Argo CD then creates the MinIO user
+kubectl -n argocd annotate application minio argocd.argoproj.io/refresh=hard --overwrite
+kubectl -n airflow rollout restart deploy/airflow-webserver deploy/airflow-scheduler
+# Remove the old default admin user
+kubectl -n minio exec deploy/minio -- sh -c 'export MC_CONFIG_DIR=$(mktemp -d); mc alias set l http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; mc admin user remove l console'
+```
+Alternatively, recreate the cluster with `make down && make up`.

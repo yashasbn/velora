@@ -49,7 +49,8 @@ consoleService:
   port: 9001
   nodePort: 30091
 
-# Default buckets created at startup
+# Default buckets created at startup. velora-logs/airflow/ holds Airflow task
+# logs (remote logging), so they survive the short-lived task pods.
 buckets:
   - name: velora-artifacts
     policy: none
@@ -57,6 +58,31 @@ buckets:
   - name: velora-logs
     policy: none
     purge: false
+
+# Airflow writes and reads task logs only under velora-logs/airflow/ (no delete).
+policies:
+  - name: velora-airflow-logs
+    statements:
+      - resources:
+          - "arn:aws:s3:::velora-logs/airflow/*"
+        actions:
+          - "s3:GetObject"
+          - "s3:PutObject"
+          - "s3:AbortMultipartUpload"
+      - resources:
+          - "arn:aws:s3:::velora-logs"
+        actions:
+          - "s3:ListBucket"
+          - "s3:GetBucketLocation"
+
+# Replaces the chart default, which creates a "console" admin user with a
+# publicly known password. The password comes from the velora-airflow-logs
+# Secret that scripts/install-argocd.sh generates.
+users:
+  - accessKey: velora-airflow-logs
+    existingSecret: velora-airflow-logs
+    existingSecretKey: secret-key
+    policy: velora-airflow-logs
 
 # Metrics endpoint for Prometheus scraping
 metrics:

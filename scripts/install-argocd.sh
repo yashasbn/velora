@@ -57,6 +57,25 @@ fi
 kubectl apply -f "$REPO_ROOT/gitops/argocd/install/namespace.yaml"
 kubectl apply -f "$REPO_ROOT/gitops/argocd/install/repo-secret.yaml"
 
+# Airflow remote-logging credentials: one random password shared by the MinIO
+# user (created by the MinIO chart) and the Airflow connection. Created before
+# Argo CD syncs because both charts reference the Secrets; reused on re-runs.
+for ns in airflow minio; do
+  kubectl get namespace "$ns" &>/dev/null || kubectl create namespace "$ns" >/dev/null
+done
+LOGS_PASSWORD="$(kubectl -n minio get secret velora-airflow-logs -o 'jsonpath={.data.secret-key}' 2>/dev/null | base64 --decode 2>/dev/null || true)"
+[[ -n "$LOGS_PASSWORD" ]] || LOGS_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+LOGS_CONNECTION="{\"conn_type\":\"aws\",\"login\":\"velora-airflow-logs\",\"password\":\"${LOGS_PASSWORD}\",\"extra\":{\"endpoint_url\":\"http://minio.minio.svc.cluster.local:9000\",\"region_name\":\"us-east-1\"}}"
+LOGS_TMP="$(mktemp -d)"; chmod 700 "$LOGS_TMP"
+printf '%s' "$LOGS_PASSWORD" > "$LOGS_TMP/secret-key"
+printf '%s' "$LOGS_CONNECTION" > "$LOGS_TMP/connection"
+kubectl -n minio create secret generic velora-airflow-logs --from-file="$LOGS_TMP/secret-key" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n airflow create secret generic velora-airflow-logs --from-file="$LOGS_TMP/connection" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+rm -rf "$LOGS_TMP"
+success "Airflow remote-logging credentials ready."
+
 # Pre-apply monitoring TLS secret and Grafana dashboard ConfigMap
 kubectl create namespace monitoring 2>/dev/null || true
 kubectl apply -f "$REPO_ROOT/gitops/apps/prometheus-stack/admission-secret.yaml" 2>/dev/null || true
