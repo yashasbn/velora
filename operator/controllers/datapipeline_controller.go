@@ -20,10 +20,12 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -153,6 +156,9 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// 4d. Reconcile CronJob
 	cronErr := r.reconcileCronJob(ctx, dp)
+	if cronErr != nil {
+		r.setCondition(dp, vv1.ConditionDAGSynced, metav1.ConditionFalse, "CronJobReconcileFailed", cronErr.Error())
+	}
 
 	// -------------------------------------------------------------------------
 	// 5. Determine overall phase and update Status
@@ -166,6 +172,7 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	} else {
 		dp.Status.Phase = vv1.PhaseReady
 		r.setCondition(dp, vv1.ConditionReady, metav1.ConditionTrue, "AllResourcesReady", "All sub-resources reconciled successfully")
+		r.observeLatestRun(ctx, dp)
 	}
 
 	metrics.PipelineReady.WithLabelValues(dp.Name, dp.Namespace).Set(boolToFloat64(anyErr == nil))
@@ -190,6 +197,73 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
+// observeLatestRun records the most recent Airflow run in the status and
+// derives the phase from it. Airflow being unreachable never fails the
+// pipeline; the last observed run state is kept until Airflow answers again.
+func (r *DataPipelineReconciler) observeLatestRun(ctx context.Context, dp *vv1.DataPipeline) {
+	if r.AirflowClient == nil {
+		return
+	}
+	logger := log.FromContext(ctx)
+
+	run, err := r.AirflowClient.GetLatestDAGRun(ctx, sanitizeName(dp.Name))
+	if err != nil {
+		logger.Info("Could not query Airflow for the latest run; keeping previous run status", "error", err.Error())
+	} else if run != nil {
+		r.recordRun(dp, run)
+	}
+
+	switch dp.Status.LastRunState {
+	case "failed":
+		dp.Status.Phase = vv1.PhaseFailed
+	case "queued", "running":
+		dp.Status.Phase = vv1.PhaseRunning
+	}
+}
+
+func (r *DataPipelineReconciler) recordRun(dp *vv1.DataPipeline, run *airflow.DAGRun) {
+	isNewRun := run.DagRunID != dp.Status.LastRunID
+	stateChanged := isNewRun || run.State != dp.Status.LastRunState
+
+	if isNewRun {
+		// A new run invalidates the summary written for the previous failure.
+		dp.Status.FailureSummary = ""
+	}
+	dp.Status.LastRunID = run.DagRunID
+	dp.Status.LastRunState = run.State
+
+	started := run.LogicalDate
+	if run.StartDate != nil {
+		started = *run.StartDate
+	}
+	if !started.IsZero() {
+		dp.Status.LastRun = &metav1.Time{Time: started}
+	}
+
+	switch run.State {
+	case "success":
+		if run.EndDate != nil {
+			dp.Status.LastSuccessfulRun = &metav1.Time{Time: *run.EndDate}
+		}
+		dp.Status.FailureSummary = ""
+		r.setCondition(dp, vv1.ConditionLastRunSucceeded, metav1.ConditionTrue, "RunSucceeded",
+			fmt.Sprintf("Airflow run %s succeeded", run.DagRunID))
+		if stateChanged {
+			r.Recorder.Eventf(dp, corev1.EventTypeNormal, vv1.EventReasonRunSucceeded, "Airflow run %s succeeded", run.DagRunID)
+		}
+	case "failed":
+		r.setCondition(dp, vv1.ConditionLastRunSucceeded, metav1.ConditionFalse, "RunFailed",
+			fmt.Sprintf("Airflow run %s failed", run.DagRunID))
+		if stateChanged {
+			r.Recorder.Eventf(dp, corev1.EventTypeWarning, vv1.EventReasonRunFailed, "Airflow run %s failed", run.DagRunID)
+			metrics.PipelineFailures.WithLabelValues(dp.Name, dp.Namespace).Inc()
+		}
+	default:
+		r.setCondition(dp, vv1.ConditionLastRunSucceeded, metav1.ConditionUnknown, "RunInProgress",
+			fmt.Sprintf("Airflow run %s is %s", run.DagRunID, run.State))
+	}
+}
+
 // handleDeletion runs cleanup when the DataPipeline is being deleted.
 // It removes the CronJob, optionally archives logs, then removes the finalizer
 // so the Kubernetes GC can proceed.
@@ -203,26 +277,11 @@ func (r *DataPipelineReconciler) handleDeletion(ctx context.Context, dp *vv1.Dat
 
 	logger.Info("Running finalizer cleanup", "pipeline", dp.Name)
 
-	// Delete the managed CronJob.
-	cronJobName := dp.Name + cronJobSuffix
-	cj := &batchv1.CronJob{}
-	if err := r.Get(ctx, types.NamespacedName{Name: cronJobName, Namespace: dp.Namespace}, cj); err == nil {
-		if err := r.Delete(ctx, cj); err != nil && !apierrors.IsNotFound(err) {
-			logger.Error(err, "Failed to delete CronJob during finalizer cleanup")
-			return ctrl.Result{}, err
-		}
-		logger.Info("Deleted CronJob", "cronJob", cronJobName)
+	if err := r.deleteOwnedResource(ctx, dp, dp.Name+cronJobSuffix, &batchv1.CronJob{}); err != nil {
+		return ctrl.Result{}, err
 	}
-
-	// Delete the managed ConfigMap.
-	cmName := dp.Name + configMapSuffix
-	cm := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{Name: cmName, Namespace: dp.Namespace}, cm); err == nil {
-		if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
-			logger.Error(err, "Failed to delete ConfigMap during finalizer cleanup")
-			return ctrl.Result{}, err
-		}
-		logger.Info("Deleted ConfigMap", "configMap", cmName)
+	if err := r.deleteOwnedResource(ctx, dp, dp.Name+configMapSuffix, &corev1.ConfigMap{}); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Note: bucket is intentionally NOT deleted by default — data should
@@ -230,7 +289,7 @@ func (r *DataPipelineReconciler) handleDeletion(ctx context.Context, dp *vv1.Dat
 	// if bucket deletion is desired (e.g., spec.destination.deleteOnRemove: true).
 
 	r.Recorder.Event(dp, corev1.EventTypeNormal, vv1.EventReasonCleanedUp,
-		fmt.Sprintf("Pipeline %s cleaned up: CronJob and ConfigMap removed", dp.Name))
+		fmt.Sprintf("Finished cleaning up resources owned by pipeline %s", dp.Name))
 
 	// Remove the finalizer — Kubernetes GC can now proceed.
 	controllerutil.RemoveFinalizer(dp, vv1.FinalizerName)
@@ -241,6 +300,26 @@ func (r *DataPipelineReconciler) handleDeletion(ctx context.Context, dp *vv1.Dat
 
 	logger.Info("Finalizer removed, deletion proceeding", "pipeline", dp.Name)
 	return ctrl.Result{}, nil
+}
+
+func (r *DataPipelineReconciler) deleteOwnedResource(ctx context.Context, dp *vv1.DataPipeline, name string, obj client.Object) error {
+	key := types.NamespacedName{Namespace: dp.Namespace, Name: name}
+	if err := r.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("getting %T %s for cleanup: %w", obj, key, err)
+	}
+	if !metav1.IsControlledBy(obj, dp) {
+		return nil
+	}
+
+	// Delete only the version whose ownership was checked.
+	uid, version := obj.GetUID(), obj.GetResourceVersion()
+	if err := r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting %T %s: %w", obj, key, err)
+	}
+	return nil
 }
 
 // reconcileBucket ensures the destination MinIO bucket exists.
@@ -326,6 +405,9 @@ func (r *DataPipelineReconciler) reconcileConfigMap(ctx context.Context, dp *vv1
 	if err != nil {
 		return fmt.Errorf("failed to get ConfigMap: %w", err)
 	}
+	if !metav1.IsControlledBy(existing, dp) {
+		return fmt.Errorf("ConfigMap %q already exists and is not controlled by this pipeline", cmName)
+	}
 
 	// Update if data has changed.
 	if !mapsEqual(existing.Data, desired.Data) {
@@ -363,7 +445,10 @@ func (r *DataPipelineReconciler) reconcileCronJob(ctx context.Context, dp *vv1.D
 	logger := log.FromContext(ctx)
 
 	cjName := dp.Name + cronJobSuffix
-	desired := r.buildCronJob(dp, cjName)
+	desired, err := r.buildCronJob(dp, cjName)
+	if err != nil {
+		return err
+	}
 
 	// Set controller reference so the CronJob is GC'd with the pipeline.
 	if err := controllerutil.SetControllerReference(dp, desired, r.Scheme); err != nil {
@@ -371,7 +456,7 @@ func (r *DataPipelineReconciler) reconcileCronJob(ctx context.Context, dp *vv1.D
 	}
 
 	existing := &batchv1.CronJob{}
-	err := r.Get(ctx, types.NamespacedName{Name: cjName, Namespace: dp.Namespace}, existing)
+	err = r.Get(ctx, types.NamespacedName{Name: cjName, Namespace: dp.Namespace}, existing)
 	if apierrors.IsNotFound(err) {
 		logger.Info("Creating CronJob", "cronJob", cjName)
 		if err := r.Create(ctx, desired); err != nil {
@@ -387,18 +472,44 @@ func (r *DataPipelineReconciler) reconcileCronJob(ctx context.Context, dp *vv1.D
 	if err != nil {
 		return fmt.Errorf("failed to get CronJob: %w", err)
 	}
+	if !metav1.IsControlledBy(existing, dp) {
+		return fmt.Errorf("CronJob %q already exists and is not controlled by this pipeline", cjName)
+	}
 
-	// Update schedule or resource spec if changed.
-	specChanged := existing.Spec.Schedule != desired.Spec.Schedule
-	if specChanged {
+	job := &existing.Spec.JobTemplate.Spec
+	desiredJob := &desired.Spec.JobTemplate.Spec
+	trigger := desiredJob.Template.Spec.Containers[0]
+	containers := job.Template.Spec.Containers
+	triggerIndex := slices.IndexFunc(containers, func(container corev1.Container) bool {
+		return container.Name == trigger.Name
+	})
+	if triggerIndex < 0 {
+		return fmt.Errorf("CronJob %q is missing its %q container", cjName, trigger.Name)
+	}
+
+	// Preserve settings outside the pipeline spec, including pod hardening.
+	changed := existing.Spec.Schedule != desired.Spec.Schedule ||
+		!equality.Semantic.DeepEqual(job.BackoffLimit, desiredJob.BackoffLimit)
+	requests := &containers[triggerIndex].Resources.Requests
+	for name, quantity := range trigger.Resources.Requests {
+		if current, ok := (*requests)[name]; ok && current.Cmp(quantity) == 0 {
+			continue
+		}
+		if *requests == nil {
+			*requests = make(corev1.ResourceList)
+		}
+		(*requests)[name] = quantity
+		changed = true
+	}
+	if changed {
 		existing.Spec.Schedule = desired.Spec.Schedule
-		existing.Spec.JobTemplate = desired.Spec.JobTemplate
+		job.BackoffLimit = desiredJob.BackoffLimit
 		if err := r.Update(ctx, existing); err != nil {
 			return fmt.Errorf("failed to update CronJob: %w", err)
 		}
-		logger.Info("Updated CronJob", "cronJob", cjName, "newSchedule", desired.Spec.Schedule)
+		logger.Info("Updated CronJob", "cronJob", cjName)
 		r.Recorder.Eventf(dp, corev1.EventTypeNormal, vv1.EventReasonDAGUpdated,
-			"Updated CronJob %q schedule to %q", cjName, desired.Spec.Schedule)
+			"Updated CronJob %q", cjName)
 	}
 
 	r.setCondition(dp, vv1.ConditionDAGSynced, metav1.ConditionTrue, "CronJobReady",
@@ -410,7 +521,7 @@ func (r *DataPipelineReconciler) reconcileCronJob(ctx context.Context, dp *vv1.D
 // buildCronJob constructs the desired CronJob spec for a DataPipeline.
 // The job runs a small "dag-trigger" container that calls Airflow's REST API.
 // This is the key architectural decision: no DAG files in shared volumes.
-func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName string) *batchv1.CronJob {
+func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName string) (*batchv1.CronJob, error) {
 	cpuReq := dp.Spec.Resources.CPU
 	if cpuReq == "" {
 		cpuReq = "100m"
@@ -419,10 +530,18 @@ func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName strin
 	if memReq == "" {
 		memReq = "128Mi"
 	}
+	cpu, err := resource.ParseQuantity(cpuReq)
+	if err != nil {
+		return nil, fmt.Errorf("invalid spec.resources.cpu: %w", err)
+	}
+	memory, err := resource.ParseQuantity(memReq)
+	if err != nil {
+		return nil, fmt.Errorf("invalid spec.resources.memory: %w", err)
+	}
 
 	successLimit := int32(3)
 	failedLimit := int32(3)
-	backoffLimit := int32(int32(dp.Spec.Retries)) //nolint:gosimple
+	backoffLimit := int32(dp.Spec.Retries)
 
 	return &batchv1.CronJob{
 		ObjectMeta: metav1.ObjectMeta{
@@ -444,9 +563,20 @@ func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName strin
 						},
 						Spec: corev1.PodSpec{
 							RestartPolicy: corev1.RestartPolicyOnFailure,
+							// The trigger only calls Airflow; it never needs the Kubernetes API.
+							AutomountServiceAccountToken: ptr.To(false),
+							SecurityContext: &corev1.PodSecurityContext{
+								RunAsNonRoot:   ptr.To(true),
+								SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+							},
 							Containers: []corev1.Container{
 								{
 									Name: "dag-trigger",
+									SecurityContext: &corev1.SecurityContext{
+										AllowPrivilegeEscalation: ptr.To(false),
+										ReadOnlyRootFilesystem:   ptr.To(true),
+										Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+									},
 									// This image calls Airflow's REST API to trigger a DAG run.
 									// It reads pipeline config from the ConfigMap mounted below.
 									// Source: operator/cmd/dag-trigger/ (built and pushed to registry).
@@ -497,8 +627,8 @@ func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName strin
 									},
 									Resources: corev1.ResourceRequirements{
 										Requests: corev1.ResourceList{
-											corev1.ResourceCPU:    resource.MustParse(cpuReq),
-											corev1.ResourceMemory: resource.MustParse(memReq),
+											corev1.ResourceCPU:    cpu,
+											corev1.ResourceMemory: memory,
 										},
 									},
 									VolumeMounts: []corev1.VolumeMount{
@@ -527,7 +657,7 @@ func (r *DataPipelineReconciler) buildCronJob(dp *vv1.DataPipeline, cjName strin
 				},
 			},
 		},
-	}
+	}, nil
 }
 
 // SetupWithManager registers the controller with the manager.

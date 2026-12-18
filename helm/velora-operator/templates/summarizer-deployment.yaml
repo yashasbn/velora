@@ -37,11 +37,11 @@ spec:
             - --airflow-username=admin
             - --poll-interval={{ .Values.summarizer.pollInterval }}
             - --llm-provider={{ .Values.summarizer.llmProvider }}
-            {{- if .Values.summarizer.geminiApiKey }}
-            - --gemini-api-key={{ .Values.summarizer.geminiApiKey }}
-            {{- end }}
             {{- if .Values.summarizer.ollamaEndpoint }}
             - --ollama-endpoint={{ .Values.summarizer.ollamaEndpoint }}
+            {{- end }}
+            {{- if .Values.summarizer.ollamaModel }}
+            - --ollama-model={{ .Values.summarizer.ollamaModel }}
             {{- end }}
           env:
             - name: AIRFLOW_PASSWORD
@@ -49,11 +49,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.airflow.secretName }}
                   key: password
-            {{- if .Values.summarizer.geminiApiKeySecret }}
+            {{- if or .Values.summarizer.geminiApiKeySecret .Values.summarizer.geminiApiKey }}
             - name: GEMINI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.summarizer.geminiApiKeySecret }}
+                  name: {{ .Values.summarizer.geminiApiKeySecret | default "velora-summarizer-gemini" }}
                   key: api-key
             {{- end }}
           resources:

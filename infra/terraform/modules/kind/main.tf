@@ -24,8 +24,8 @@ resource "kind_cluster" "velora" {
     kind        = "Cluster"
     api_version = "kind.x-k8s.io/v1alpha4"
 
-    # Control plane node with host port mappings so services are
-    # reachable from the Windows host (or the WSL2 distro).
+    # Keep development services reachable locally without publishing their
+    # default credentials and cleartext endpoints to the network.
     node {
       role = "control-plane"
 
@@ -33,6 +33,7 @@ resource "kind_cluster" "velora" {
       extra_port_mappings {
         container_port = 30080
         host_port      = 30080
+        listen_address = "127.0.0.1"
         protocol       = "TCP"
       }
 
@@ -40,6 +41,7 @@ resource "kind_cluster" "velora" {
       extra_port_mappings {
         container_port = 30081
         host_port      = 30081
+        listen_address = "127.0.0.1"
         protocol       = "TCP"
       }
 
@@ -47,6 +49,7 @@ resource "kind_cluster" "velora" {
       extra_port_mappings {
         container_port = 30090
         host_port      = 30090
+        listen_address = "127.0.0.1"
         protocol       = "TCP"
       }
 
@@ -54,6 +57,7 @@ resource "kind_cluster" "velora" {
       extra_port_mappings {
         container_port = 30091
         host_port      = 30091
+        listen_address = "127.0.0.1"
         protocol       = "TCP"
       }
 
@@ -61,6 +65,7 @@ resource "kind_cluster" "velora" {
       extra_port_mappings {
         container_port = 30300
         host_port      = 30300
+        listen_address = "127.0.0.1"
         protocol       = "TCP"
       }
 

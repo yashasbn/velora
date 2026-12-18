@@ -1,0 +1,173 @@
+# Demo source database for the sample DataPipelines (local development only).
+#
+# Applied by scripts/setup-samples.sh, which first creates the
+# demo-postgres-admin Secret with a random superuser password. Data lives on an
+# emptyDir and is re-seeded whenever the pod restarts. Rows span 30 days in the
+# past to 60 days in the future, so the sample transforms keep finding data.
+#
+# The pipelines connect as velora_reader, which can only read the two tables.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-postgres-init
+  labels:
+    app.kubernetes.io/name: demo-postgres
+    app.kubernetes.io/part-of: velora-samples
+data:
+  01-seed.sql: |
+    CREATE ROLE velora_reader LOGIN PASSWORD 'velora-demo-reader';
+    CREATE DATABASE sales;
+    CREATE DATABASE events;
+    REVOKE CONNECT ON DATABASE sales, events FROM PUBLIC;
+    GRANT CONNECT ON DATABASE sales, events TO velora_reader;
+
+    \connect sales
+    CREATE TABLE raw_transactions (
+      transaction_id   BIGSERIAL PRIMARY KEY,
+      transaction_time TIMESTAMPTZ NOT NULL,
+      product_id       INT NOT NULL,
+      product_category TEXT NOT NULL,
+      quantity         INT NOT NULL,
+      unit_price       NUMERIC(10, 2) NOT NULL,
+      discount_rate    NUMERIC(4, 3) NOT NULL,
+      customer_id      INT NOT NULL,
+      status           TEXT NOT NULL
+    );
+    INSERT INTO raw_transactions
+      (transaction_time, product_id, product_category, quantity, unit_price, discount_rate, customer_id, status)
+    SELECT ts,
+           1 + (n % 8),
+           (ARRAY['electronics', 'books', 'grocery', 'apparel'])[1 + (n % 4)],
+           1 + (n % 5),
+           (5 + (n % 40) * 2.5)::NUMERIC(10, 2),
+           ((n % 4) * 0.05)::NUMERIC(4, 3),
+           1000 + (n % 250),
+           CASE WHEN n % 17 = 0 THEN 'refunded' ELSE 'completed' END
+    FROM (
+      SELECT ts, row_number() OVER () AS n
+      FROM generate_series(date_trunc('day', now()) - INTERVAL '30 days',
+                           date_trunc('day', now()) + INTERVAL '60 days',
+                           INTERVAL '20 minutes') AS ts
+    ) s;
+    GRANT USAGE ON SCHEMA public TO velora_reader;
+    GRANT SELECT ON raw_transactions TO velora_reader;
+
+    \connect events
+    CREATE TABLE user_events (
+      event_id           BIGSERIAL PRIMARY KEY,
+      event_time         TIMESTAMPTZ NOT NULL,
+      event_type         TEXT NOT NULL,
+      platform           TEXT NOT NULL,
+      region             TEXT NOT NULL,
+      user_id            INT NOT NULL,
+      session_id         TEXT NOT NULL,
+      session_start_time TIMESTAMPTZ NOT NULL,
+      session_end_time   TIMESTAMPTZ
+    );
+    INSERT INTO user_events
+      (event_time, event_type, platform, region, user_id, session_id, session_start_time, session_end_time)
+    SELECT ts,
+           (ARRAY['page_view', 'page_view', 'page_view', 'add_to_cart', 'purchase'])[1 + (n % 5)],
+           (ARRAY['web', 'ios', 'android'])[1 + (n % 3)],
+           (ARRAY['us-east', 'eu-west', 'ap-south'])[1 + (n % 3)],
+           5000 + (n % 400),
+           'session-' || (n / 6),
+           ts - INTERVAL '5 minutes',
+           CASE WHEN n % 7 = 0 THEN NULL ELSE ts + INTERVAL '10 minutes' END
+    FROM (
+      SELECT ts, row_number() OVER () AS n
+      FROM generate_series(date_trunc('hour', now()) - INTERVAL '2 days',
+                           date_trunc('hour', now()) + INTERVAL '60 days',
+                           INTERVAL '1 minute') AS ts
+    ) s;
+    GRANT USAGE ON SCHEMA public TO velora_reader;
+    GRANT SELECT ON user_events TO velora_reader;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: demo-postgres
+    app.kubernetes.io/part-of: velora-samples
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-postgres
+        app.kubernetes.io/part-of: velora-samples
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: demo-postgres-admin
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "events"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: demo-postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: demo-postgres
+    app.kubernetes.io/part-of: velora-samples
+spec:
+  selector:
+    app.kubernetes.io/name: demo-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

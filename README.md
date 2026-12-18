@@ -81,157 +81,128 @@ graph TD
 ---
 
 
-## Environment Setup
+## Requirements
 
-> [!IMPORTANT]
-> **Execution Environment — WSL2 Ubuntu Required:**
-> Velora's infrastructure scripts, Kubernetes tooling, Makefiles, and port-forwarding daemons require a Linux POSIX environment.
-> On Windows machines, **ALL commands and scripts MUST be executed inside WSL2 Ubuntu**, never in Windows PowerShell or CMD.
+Run every command from the repository root in a Bash terminal.
 
-### Prerequisites
+| Host | Where to run Velora | Container runtime |
+|------|---------------------|-------------------|
+| macOS (Intel or Apple silicon) | macOS terminal | Docker Desktop, or Colima (`colima start --cpu 4 --memory 12 --disk 60`) |
+| Linux | Linux terminal | Docker Engine (your user in the `docker` group) |
+| Windows 10/11 | Ubuntu under WSL2 — not PowerShell, CMD, or Git Bash | Docker Desktop with WSL2 integration enabled for Ubuntu |
 
-Install the following tools **inside WSL2 Ubuntu** (not Windows):
+**Resources available to Docker:** at least 4 CPUs, 8 GiB memory (12 GiB recommended), and 25 GiB free disk. Stop other local clusters first; they compete for the same CPU.
 
-| Tool | Min Version | Install Guide |
+| Tool | Min Version | Installation |
 |------|-------------|---------------|
-| **Docker Desktop** | 24.x | [docs.docker.com](https://docs.docker.com/desktop/install/windows-install/) — enable WSL2 backend |
-| **Go** | 1.22+ | `sudo snap install go --classic` or [go.dev/dl](https://go.dev/dl/) |
-| **Terraform** | 1.6+ | `sudo snap install terraform --classic` |
-| **Helm** | 3.x | `sudo snap install helm --classic` |
-| **kubectl** | 1.30+ | `sudo snap install kubectl --classic` |
-| **kind** | 0.23+ | `go install sigs.k8s.io/kind@latest` |
-| **kubebuilder** | 4.x | `go install sigs.k8s.io/kubebuilder/cmd@latest` |
+| **Docker** | 28+ | [Docker installation](https://docs.docker.com/get-docker/) |
+| **Go** | 1.26.12+ | [Go downloads](https://go.dev/dl/) (builds the Velora images) |
+| **Terraform** | 1.6+ | [Terraform installation](https://developer.hashicorp.com/terraform/install) |
+| **Helm** | 3.x | [Helm installation](https://helm.sh/docs/intro/install/) |
+| **kubectl** | 1.30+ | [Kubernetes tools](https://kubernetes.io/docs/tasks/tools/) |
+| **kind** | 0.23+ | [kind installation](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) |
+| **Make, Git** | — | macOS: `xcode-select --install` · Ubuntu/WSL2: `sudo apt install make git` |
 
-### Configure Your Shell (Session Only)
-
-Velora uses a **session-only** environment — it does NOT permanently modify your `.bashrc`. When you want to work on Velora, source the env script:
-
-```bash
-cd /mnt/c/Projects/velora
-source scripts/env.sh
-```
-
-This sets `KUBECONFIG` and `PATH` **only for the current terminal**. Close the terminal and it's gone.
-
-> [!TIP]
-> If you also want Go and snap tools available globally (for non-Velora work), you can optionally add just the PATH line to `~/.bashrc`:
-> ```bash
-> export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin:/snap/bin
-> ```
-> But **never** put `KUBECONFIG` in `.bashrc` — it will interfere with other clusters.
-
-### Verify Your Environment
-
-Run the verification script to check all tools and display a clean status summary:
-
-```bash
-cd /mnt/c/Projects/velora
-./scripts/check-tools.sh
-```
-
-<details>
-<summary>Or verify tools manually</summary>
-
-```bash
-docker info               # Docker daemon is running
-kind version              # kind CLI
-kubectl version --client  # kubectl CLI
-helm version              # Helm CLI
-terraform version         # Terraform CLI
-go version                # Go compiler
-```
-</details>
+**Windows:** install WSL2 and Ubuntu (`wsl --install -d Ubuntu`), enable *Settings → Resources → WSL integration → Ubuntu* in Docker Desktop, give WSL2 enough memory in `%UserProfile%\.wslconfig` (`[wsl2]` / `memory=12GB`), then clone this repository **inside the Ubuntu filesystem** (for example `~/velora`, not `/mnt/c/...`) and run everything from the Ubuntu terminal.
 
 ---
 
-## Setup & Bootstrap (Phase 1)
-
-You can initialize the Velora platform using either the **3-step modular workflow** or the **all-in-one bootstrap script**.
-
-### Option A: 4-Step Modular Setup (Recommended for Step-by-Step Control)
+## Quick Start
 
 ```bash
-cd /mnt/c/Projects/velora
-chmod +x scripts/*.sh
-
-# Step 1: Pre-download all 14 container images to local Docker host
-./scripts/pull-images.sh
-
-# Step 2: Provision the 'velora' Kind cluster via Terraform and tune network MTU
-./scripts/create-cluster.sh
-
-# Step 3: Load pre-downloaded images into Kind cluster nodes
-./scripts/load-images.sh
-
-# Step 4: Install ArgoCD via Helm and apply App-of-Apps
-./scripts/install-argocd.sh
+make preflight   # checks tools, Docker CPU/memory/disk, kernel limits, and ports
+make up          # creates the cluster and deploys everything (~15–30 min the first time)
+make e2e         # proves a pipeline really runs and a failure is really diagnosed
 ```
 
-### Option B: All-in-One Automated Bootstrap
+`make preflight` stops with an exact fix for anything that would break the install. The most common one is low inotify limits, which make Kind worker nodes fail to join; fix it with `make fix-inotify` (it must be re-run after Docker or the VM restarts). It also fails if another program is using a dashboard port (8080, 8081, 3000, 9000, 9001, 9090); ports held by Velora's own `make ui` are fine, so re-running `make up` is safe.
+
+`make up` runs these steps, each of which can also be run on its own:
+
+| Step | Script | What it does |
+|------|--------|--------------|
+| 1 | `scripts/pull-images.sh` | Downloads third-party images to the host once, avoiding pull timeouts inside Kind |
+| 2 | `scripts/create-cluster.sh` | Creates the `velora` Kind cluster (1 control plane + 2 workers) with Terraform |
+| 3 | `scripts/load-images.sh` | Loads the cached images into the cluster nodes |
+| 4 | `scripts/build-images.sh` | Builds the operator, DAG-trigger, and summarizer images and loads them into Kind |
+| 5 | `scripts/install-argocd.sh` | Installs Argo CD and the app-of-apps, which deploys Airflow, MinIO, Prometheus/Grafana, and the operator |
+| 6 | `scripts/wait-for-platform.sh` | Waits until every Argo CD application is Synced and Healthy |
+| 7 | `scripts/setup-samples.sh` | Deploys a demo Postgres database and the two sample pipelines |
+| 8 | `scripts/verify-phase.sh 5` | Checks every component |
+
+Argo CD deploys from GitHub, not from your local checkout. By default it uses the `main` branch of `https://github.com/yashasbn/velora.git`. To deploy a fork or another branch, push it first and run, for example:
 
 ```bash
-cd /mnt/c/Projects/velora
-chmod +x scripts/*.sh
-
-# Runs Step 1 -> Step 2 -> Step 3 -> Step 4 automatically
-./scripts/bootstrap.sh
+GITHUB_REPO=https://github.com/<you>/velora.git VELORA_GIT_REVISION=my-branch make up
 ```
 
-The setup sequence ensures:
-1. **Host Image Cache**: Downloads images to host first (`pull-images.sh`), preventing network timeouts inside Kind containers.
-2. **Cluster Creation**: Provisions `velora` cluster with Terraform (`create-cluster.sh`) and tunes MTU/MSS for WSL2 compatibility.
-3. **Instant Pod Startup**: Pre-loads images into cluster nodes (`load-images.sh`) so workloads start instantly from local cache.
-4. **GitOps Deployment**: Installs ArgoCD via Helm and applies App-of-Apps (`install-argocd.sh`).
+On machines with less memory, `TF_VAR_worker_count=0 make up` creates a single-node cluster instead.
 
-### 2. Access Dashboards (Port Forwarding)
+### What `make e2e` verifies
 
-Run the port-forward script in a **dedicated WSL2 terminal window/tab**:
+1. Triggers the `daily-sales-etl` pipeline through its CronJob, waits for the Airflow run to succeed, confirms the CSV output exists in MinIO (`analytics-warehouse/daily-sales-etl/<run>.csv`), and checks that the `DataPipeline` status recorded the successful run.
+2. Creates a pipeline with broken SQL, waits for it to fail, and checks that the pipeline phase becomes `Failed` and the summarizer writes a `failureSummary` that names the real database error. The temporary pipeline is removed afterwards.
+
+It exits non-zero if anything does not work. If it fails, run `make doctor` and see [docs/troubleshooting.md](docs/troubleshooting.md).
+
+### Dashboards
+
+New Kind clusters publish ports only on `127.0.0.1`. Run the port-forwards in a separate terminal:
+
 ```bash
-cd /mnt/c/Projects/velora
-./scripts/port-forward.sh all
+make ui
 ```
-
-Once running, access services from your Windows browser:
 
 | Service | URL | Credentials |
 |---------|-----|-------------|
-| **ArgoCD** | [http://localhost:30080](http://localhost:30080) | `admin` / `admin` |
-| **Airflow** | [http://localhost:30081](http://localhost:30081) | `admin` / `admin` |
-| **Grafana** | [http://localhost:30300](http://localhost:30300) | `admin` / `admin` |
-| **MinIO Console** | [http://localhost:30090](http://localhost:30090) | `velora` / `velora-minio-secret` |
+| **Argo CD** | [http://localhost:8080](http://localhost:8080) | `admin` / `admin` |
+| **Airflow** | [http://localhost:8081](http://localhost:8081) | `admin` / `admin` (login required) |
+| **Grafana** | [http://localhost:3000](http://localhost:3000) | `admin` / `admin` |
+| **MinIO Console** | [http://localhost:9001](http://localhost:9001) | `velora` / `velora-minio-secret` |
 
-### 3. Build & Deploy the Operator (Phase 3)
+These are demo credentials for a local cluster; do not expose these ports to a network.
 
-The Velora Operator is custom-built and not pushed to a public registry. Build and load it into kind:
+### Running Your Own Pipeline
+
+A `DataPipeline` needs a few objects in its namespace. Create them once per namespace, listing every destination bucket its pipelines use:
 
 ```bash
-cd /mnt/c/Projects/velora/operator
-make docker-build
-kind load docker-image ghcr.io/yashasbn/velora-operator:latest --name velora
+./scripts/setup-pipeline-namespace.sh <namespace> <bucket> [bucket...]
 ```
 
-Once loaded, ArgoCD will automatically detect the image and start the `velora-operator` deployment.
+This creates a dedicated Airflow user that can only trigger DAGs, a MinIO user that can only read and write the listed buckets, and a task service account without Kubernetes API access. Then provide:
 
-To deploy sample pipelines and verify the Operator:
+- a Secret with the source connection (`host`, `port`, `username`, `password`, `dbname`), referenced by `spec.source.secretRef`;
+- a ConfigMap with the SQL, referenced by `spec.transformRef` as `<configmap>/<key>`.
+
+See `pipelines/` and `examples/` for complete examples. Each pipeline becomes an Airflow DAG automatically (`my-pipeline` → `my_pipeline`). Its status shows the result of the latest Airflow run:
+
 ```bash
-cd /mnt/c/Projects/velora
-kubectl apply -f pipelines/
-./scripts/verify-phase.sh 3
+kubectl get datapipelines
+kubectl get datapipeline daily-sales-etl -o jsonpath='{.status.lastRunState}{"\n"}{.status.failureSummary}{"\n"}'
 ```
 
-### 4. Deploy the AI Failure Summarizer (Phase 5)
+### AI Failure Summaries
 
-Build and load the summarizer service into kind:
+The summarizer reads the failed task's logs and writes `status.failureSummary`. With no LLM configured it extracts the most relevant error lines. To use an LLM, set one of these Helm values on the `velora-operator` chart:
+
+- `summarizer.ollamaEndpoint` (and optionally `summarizer.ollamaModel`) for a local Ollama server;
+- `summarizer.geminiApiKeySecret`: the name of a Secret in `velora-system` with key `api-key`.
+
+### Developing Velora
 
 ```bash
-cd /mnt/c/Projects/velora/operator
-kind load docker-image ghcr.io/yashasbn/velora-summarizer:latest --name velora
+make test     # operator unit and integration tests (no Docker or cluster needed)
+make images   # rebuild the Velora images and reload them into the running cluster
+make samples  # reinstall the demo database and sample pipelines
 ```
 
-Verify Phase 5:
+`make test` downloads Kubernetes envtest binaries for your OS and architecture. To use preinstalled binaries, set `KUBEBUILDER_ASSETS`.
+
+For manual `kubectl` use, load the session-only environment (it sets `KUBECONFIG` for the current terminal only):
+
 ```bash
-cd /mnt/c/Projects/velora
-./scripts/verify-phase.sh 5
+source scripts/env.sh
 ```
 
 ---
@@ -265,31 +236,20 @@ docker restart velora-worker2 2>/dev/null || true
 sleep 10
 kubectl cluster-info
 
-# 3b. If "velora" is NOT listed — re-bootstrap from scratch:
-cd /mnt/c/Projects/velora
-./scripts/bootstrap.sh
+# 3b. If "velora" is NOT listed — recreate it:
+make up
 ```
 
 ---
 
 ## Teardown
 
-To stop everything and return to a clean state:
-
 ```bash
-# Delete the kind cluster (all pods, nodes, namespaces)
-kind delete cluster --name velora
-
-# Clean up downloaded container images from host & nodes
-./scripts/clean-images.sh
-
-# Remove kubeconfig
-rm -f ~/.kube/velora-config
-
-# Clean up Terraform state
-cd /mnt/c/Projects/velora/infra/terraform
-rm -f terraform.tfstate terraform.tfstate.backup .terraform.lock.hcl
+make down                    # deletes the velora cluster, its kubeconfig, and Terraform state
+./scripts/clean-images.sh    # optional: also remove the cached Velora images from Docker
 ```
+
+Other clusters, images, and volumes are not touched.
 
 ---
 
@@ -303,7 +263,11 @@ Hit an error? See **[docs/troubleshooting.md](docs/troubleshooting.md)** for kno
 | `chmod` not recognized | Running in PowerShell | Switch to WSL2 Ubuntu |
 | `kind` / `helm` not found | Missing from PATH | Add `/snap/bin` and `$HOME/go/bin` to PATH |
 | `connection refused` on kubectl | Cluster not running | See **Cluster Recovery** above |
-| `timed out waiting for the condition` | Image pull timeout | Bootstrap now pre-loads images; re-run `./scripts/bootstrap.sh` |
+| `timed out waiting for the condition` | Image pull timeout | Bootstrap now pre-loads images; re-run `make up` |
+| Worker node fails to join (`Too many open files`) | Low inotify limits in Docker VM | `make fix-inotify`, then `make down && make up` |
+| Argo CD apps `Unknown`, repo-server restarting | Docker VM CPU-starved | Stop other clusters; see troubleshooting Issue 13 |
+| `ErrImageNeverPull` on Velora pods | Velora images not loaded | `make images` |
+| `make e2e` fails | See message | Run `make doctor`; see troubleshooting Issue 16 |
 | Docker permission denied | User not in docker group | `sudo usermod -aG docker $USER` then re-login |
 | ArgoCD SSL certificate error | Repo secret misconfigured | Check `gitops/argocd/install/repo-secret.yaml` has `insecure: "true"` |
 | Wrong WSL distro (`docker-desktop`) | Default WSL not Ubuntu | `wsl --set-default Ubuntu` |

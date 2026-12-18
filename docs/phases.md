@@ -119,12 +119,12 @@ Eliminate manual infrastructure provisioning by introducing a Kubernetes-native 
    - **Reconcile Loop Actions:**
      - **Secret Verification:** Verifies upstream database connection secrets exist.
      - **Bucket Provisioning:** Uses the MinIO/S3 Go SDK to automatically ensure the target destination bucket exists.
-     - **Airflow DAG Synchronization:** Mounts pipeline definitions and triggers Airflow runs via REST API.
+     - **Airflow Scheduling:** Reconciles the trigger CronJob when the schedule, retry count, or resource requests change. Invalid resource quantities are reported in pipeline status.
      - **Status Transitions:** Sets fine-grained `metav1.Condition` entries:
        - `BucketCreated`: `True` when MinIO bucket is verified.
-       - `DAGSynced`: `True` when pipeline definition is synchronized with Airflow.
+       - `DAGSynced`: `True` when the Airflow trigger CronJob is up to date; this does not verify that Airflow has registered the DAG.
        - `Ready`: `True` when all dependencies are satisfied.
-     - **Finalizer Management:** Implements `velora.dev/finalizer` to ensure clean deletion of child CronJobs and ConfigMaps before CR removal, while protecting MinIO buckets against accidental data loss.
+     - **Finalizer Management:** Removes only the CronJob and ConfigMap owned by that pipeline and preserves MinIO buckets. A name conflict with an unrelated resource is reported rather than adopting, changing, or deleting it.
 
 ### Verification Criteria (`verify-phase.sh 3`)
 - `datapipelines.velora.dev` CRD registered in the Kubernetes API.

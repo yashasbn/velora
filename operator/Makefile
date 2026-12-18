@@ -1,5 +1,5 @@
 # Velora Operator Makefile
-# Run targets from inside WSL2 from the operator/ directory.
+# Run targets from the operator/ directory (from WSL2 on Windows).
 
 # ---------------------------------------------------------------------------
 # Config
@@ -9,7 +9,7 @@ IMG                ?= ghcr.io/yashasbn/velora-operator:latest
 DAG_TRIGGER_IMG    ?= ghcr.io/yashasbn/velora-dag-trigger:latest
 SUMMARIZER_IMG     ?= ghcr.io/yashasbn/velora-summarizer:latest
 CONTROLLER_GEN     ?= $(shell which controller-gen 2>/dev/null || echo "go run sigs.k8s.io/controller-tools/cmd/controller-gen")
-ENVTEST            ?= $(shell which setup-envtest 2>/dev/null || echo "go run sigs.k8s.io/controller-runtime/tools/setup-envtest")
+ENVTEST            ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20261123162629-61531643b2c4
 GOBIN              ?= $(shell go env GOBIN)
 ifeq ($(GOBIN),)
   GOBIN = $(shell go env GOPATH)/bin
@@ -89,13 +89,14 @@ vet:
 # Testing
 # ---------------------------------------------------------------------------
 .PHONY: test
-test: manifests generate fmt vet envtest
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use 1.30.0 --bin-dir $(GOBIN) -p path)" \
-		go test ./tests/... -v -count=1 -timeout 120s
+test:
+	assets="$${KUBEBUILDER_ASSETS:-}" && \
+		if [ -z "$$assets" ]; then assets="$$( $(ENVTEST) use 1.30.0 -p path )"; fi && \
+		KUBEBUILDER_ASSETS="$$assets" go test ./... -count=1 -timeout 120s
 
 .PHONY: envtest
 envtest: ## Download envtest binaries if not present
-	@$(ENVTEST) use 1.30.0 --bin-dir $(GOBIN) -p path
+	@$(ENVTEST) use 1.30.0 -p path
 
 # ---------------------------------------------------------------------------
 # Install / Uninstall CRDs

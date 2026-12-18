@@ -1,0 +1,5 @@
+apiVersion: v2
+name: velora-apps
+description: Argo CD child Applications for the Velora platform (rendered by the velora-apps App-of-Apps).
+type: application
+version: 0.1.0

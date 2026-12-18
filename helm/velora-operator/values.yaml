@@ -47,9 +47,15 @@ summarizer:
     tag: latest
     pullPolicy: Never
   pollInterval: "10s"
+  # "mock" summarizes the failed task's log lines offline; "gemini" and
+  # "ollama" fall back to that offline summary when unavailable.
   llmProvider: "mock"
+  # Prefer an existing Secret with key "api-key"; geminiApiKey is stored in a
+  # chart-managed Secret and never passed on the command line.
+  geminiApiKeySecret: ""
   geminiApiKey: ""
   ollamaEndpoint: "http://localhost:11434"
+  ollamaModel: "llama3.2"
   resources:
     requests:
       cpu: 20m

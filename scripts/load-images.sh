@@ -20,14 +20,21 @@ warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 fatal()   { echo -e "${RED}[FAIL]${NC}  $*"; exit 1; }
 
 export PATH="$PATH:/snap/bin:/usr/local/go/bin:$HOME/go/bin"
-export KUBECONFIG="$HOME/.kube/velora-config"
 
 CLUSTER="${CLUSTER_NAME:-velora}"
 
-# Check kind cluster
-if ! kind get clusters 2>/dev/null | grep -q "^${CLUSTER}$"; then
+if ! nodes=$(kind get nodes --name "$CLUSTER") || [[ -z "$nodes" ]]; then
   fatal "Kind cluster '${CLUSTER}' is not running. Start it first with ./scripts/bootstrap.sh"
 fi
+
+load_platform_image() (
+  local img="$1" platform archive
+  platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$img")
+  archive=$(mktemp "${TMPDIR:-/tmp}/velora-image.XXXXXX")
+  trap 'rm -f -- "$archive"' EXIT
+  docker image save --platform "$platform" --output "$archive" "$img"
+  kind load image-archive "$archive" --name "$CLUSTER"
+)
 
 IMAGES=(
   # ArgoCD components
@@ -42,6 +49,7 @@ IMAGES=(
   # Airflow & Database
   "apache/airflow:2.9.3"
   "postgres:16-alpine"
+  "docker.io/bitnami/postgresql:latest"
 
   # Prometheus stack & Grafana
   "quay.io/prometheus/prometheus:v2.53.0"
@@ -65,7 +73,10 @@ for img in "${IMAGES[@]}"; do
     info "  Image not found locally, pulling $img first..."
     docker pull "$img"
   fi
-  kind load docker-image "$img" --name "$CLUSTER"
+  if ! kind load docker-image "$img" --name "$CLUSTER"; then
+    warn "Kind image import failed; retrying with a single-platform Docker archive (Docker 28+)."
+    load_platform_image "$img"
+  fi
   success "[$index/$TOTAL] Loaded $img into Kind nodes."
   ((index++)) || true
 done
