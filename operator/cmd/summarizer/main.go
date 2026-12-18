@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -173,7 +174,11 @@ func runScan(ctx context.Context, k8sClient client.Client, airflowClient airflow
 
 		logger.Info("Found failed pipeline without summary", "pipeline", dp.Name, "namespace", dp.Namespace)
 
-		evidence := failureEvidence(ctx, airflowClient, dp)
+		evidence, err := failureEvidence(ctx, airflowClient, dp)
+		if err != nil {
+			logger.Error(err, "Failed to retrieve failure evidence; will retry", "pipeline", dp.Name, "namespace", dp.Namespace)
+			continue
+		}
 		summary := generateSummary(ctx, llm, dp.Name, evidence)
 
 		// The optimistic lock stops a summary for an older run overwriting a
@@ -191,7 +196,7 @@ func runScan(ctx context.Context, k8sClient client.Client, airflowClient airflow
 
 // failureEvidence returns the failed Airflow task's logs, or the reconcile
 // error when the pipeline failed before any run happened.
-func failureEvidence(ctx context.Context, airflowClient airflow.Client, dp *vv1.DataPipeline) string {
+func failureEvidence(ctx context.Context, airflowClient airflow.Client, dp *vv1.DataPipeline) (string, error) {
 	if dp.Status.LastRunState == "failed" && dp.Status.LastRunID != "" {
 		dagID := sanitizeName(dp.Name)
 		taskID, try, err := airflowClient.GetFailedTaskInstance(ctx, dagID, dp.Status.LastRunID)
@@ -199,21 +204,38 @@ func failureEvidence(ctx context.Context, airflowClient airflow.Client, dp *vv1.
 			var logs string
 			logs, err = airflowClient.GetTaskLogs(ctx, dagID, dp.Status.LastRunID, taskID, try)
 			if err == nil {
-				return tail(logs, maxPromptLogBytes)
+				return boundedEvidence(logs), nil
 			}
 		}
-		return fmt.Sprintf("Airflow run %s failed, but its task logs could not be retrieved: %v", dp.Status.LastRunID, err)
+		return "", fmt.Errorf("retrieving task logs for Airflow run %s: %w", dp.Status.LastRunID, err)
 	}
 	for _, c := range dp.Status.Conditions {
 		if c.Type == vv1.ConditionReady && c.Status != "True" {
-			return fmt.Sprintf("error: %s", c.Message)
+			return fmt.Sprintf("error: %s", c.Message), nil
 		}
 	}
-	return "error: the pipeline is in the Failed phase but no error details were recorded"
+	return "error: the pipeline is in the Failed phase but no error details were recorded", nil
 }
 
 // maxPromptLogBytes bounds how much log text is sent to an LLM.
 const maxPromptLogBytes = 12 << 10
+
+var exceptionLine = regexp.MustCompile(`\b(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)|errors\.[A-Za-z_][A-Za-z0-9_]*):`)
+
+func boundedEvidence(logs string) string {
+	if len(logs) <= maxPromptLogBytes {
+		return logs
+	}
+	reason := errorLine(logs)
+	if reason == "" || strings.Contains(tail(logs, maxPromptLogBytes), reason) {
+		return tail(logs, maxPromptLogBytes)
+	}
+	if len(reason) > 1000 {
+		reason = reason[:1000]
+	}
+	prefix := "Earlier error: " + reason + "\n"
+	return prefix + tail(logs, maxPromptLogBytes-len(prefix))
+}
 
 type llmConfig struct {
 	provider       string
@@ -258,31 +280,47 @@ func generateSummary(ctx context.Context, llm llmConfig, name, logs string) stri
 	return fmt.Sprintf("[Offline Analysis, %s unavailable]: %s", llm.provider, offlineSummary(logs))
 }
 
-// offlineSummary picks the most specific error line from the logs.
-func offlineSummary(logs string) string {
-	// Exceptions name the cause; generic "failed" lines usually just echo it.
-	var lastError, lastFailed, lastLine string
+func errorLine(logs string) string {
+	var lastException, lastWrapper, lastError, lastFailed string
 	for _, line := range strings.Split(logs, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		lastLine = line
 		lower := strings.ToLower(line)
 		switch {
 		case strings.HasPrefix(lower, "traceback"):
+		case exceptionLine.MatchString(line) && strings.Contains(line, "AirflowException: Pod ") && strings.Contains(line, " returned a failure"):
+			lastWrapper = line
+		case exceptionLine.MatchString(line):
+			lastException = line
 		case strings.Contains(lower, "error") || strings.Contains(lower, "exception") || strings.Contains(lower, "fatal"):
 			lastError = line
 		case strings.Contains(lower, "failed"):
 			lastFailed = line
 		}
 	}
-	reason := lastError
-	if reason == "" {
-		reason = lastFailed
+	if lastException != "" {
+		return lastException
 	}
+	if lastWrapper != "" {
+		return lastWrapper
+	}
+	if lastError != "" {
+		return lastError
+	}
+	return lastFailed
+}
+
+// offlineSummary picks the most specific error line from the logs.
+func offlineSummary(logs string) string {
+	reason := errorLine(logs)
 	if reason == "" {
-		reason = lastLine
+		for _, line := range strings.Split(logs, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				reason = line
+			}
+		}
 	}
 	if reason == "" {
 		return "The run failed without log output. Check the task in the Airflow UI."

@@ -55,7 +55,7 @@ webserver:
       memory: 512Mi
     limits:
       cpu: 1000m
-      memory: 1Gi
+      memory: 2Gi
   service:
     type: NodePort
     ports:
@@ -135,6 +135,8 @@ env:
     value: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
   - name: AIRFLOW__WEBSERVER__EXPOSE_CONFIG
     value: "true"
+  - name: AIRFLOW__WEBSERVER__WORKERS
+    value: "2"
   - name: AIRFLOW__CORE__LOAD_EXAMPLES
     value: "false"
   # Task pods are deleted when they finish, taking their local logs with them.
