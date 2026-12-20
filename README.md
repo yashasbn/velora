@@ -145,6 +145,13 @@ On machines with less memory, `TF_VAR_worker_count=0 make up` creates a single-n
 
 It exits non-zero if anything does not work. If it fails, run `make doctor` and see [docs/troubleshooting.md](docs/troubleshooting.md).
 
+### GitHub Actions checks
+
+Pull requests to `main` and pushes to `main` run two checks in parallel:
+
+- **Linux / three-node E2E:** runs preflight, installs the default Kind cluster, and runs `make e2e` against the checked-out revision. Budget roughly 20–40 minutes.
+- **Windows / WSL2 build and smoke:** runs inside Ubuntu on a Windows runner. Checks the Bash scripts, builds the Go binaries, and runs the operator tests. Budget roughly 5–15 minutes. This does not start Docker Desktop or Kind; use the Quick Start in WSL2 to verify the full Windows setup.
+
 ### Dashboards
 
 New Kind clusters publish ports only on `127.0.0.1`. Run the port-forwards in a separate terminal:
