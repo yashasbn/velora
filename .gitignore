@@ -29,3 +29,10 @@ bin/k8s/
 # OS
 .DS_Store
 Thumbs.db
+
+# Diagnostics reports (make doctor)
+velora-doctor-*.txt
+
+# Python
+__pycache__/
+*.pyc

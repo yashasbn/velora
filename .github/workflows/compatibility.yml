@@ -1,0 +1,99 @@
+name: Platform compatibility
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-e2e:
+    name: Linux / three-node E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Make room for Kind images
+        # These SDKs are preinstalled on this disposable runner but not used by Velora.
+        run: |
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet
+          df -h "$(docker info --format '{{.DockerRootDir}}')"
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: operator/go.mod
+          cache: false
+      - uses: hashicorp/setup-terraform@5e8dbf3c6d9deaf4193ca7a8fb23f2ac83bb6c85 # v4.0.0
+        with:
+          terraform_wrapper: false
+      - name: Install kubectl matching the default Kind cluster
+        working-directory: ${{ runner.temp }}
+        env:
+          KUBECTL_VERSION: v1.30.2
+        run: |
+          url="https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          curl --retry 3 -fsSLo kubectl "$url"
+          curl --retry 3 -fsSLo kubectl.sha256 "$url.sha256"
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum --check
+          install -Dm755 kubectl "$RUNNER_TEMP/velora-tools/kubectl"
+          echo "$RUNNER_TEMP/velora-tools" >> "$GITHUB_PATH"
+      - name: Install and test Velora
+        run: |
+          export GITHUB_REPO="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export VELORA_GIT_REVISION="$(git rev-parse HEAD)"
+          make fix-inotify
+          make preflight
+          make up
+          export KUBECONFIG="$HOME/.kube/velora-config"
+          nodes="$(kubectl get nodes -o name)"
+          test "$(wc -l <<< "$nodes")" -eq 3
+          kubectl wait --for=condition=Ready nodes --all --timeout=120s
+          make e2e
+      - name: Show cluster status on failure
+        if: failure()
+        env:
+          KUBECONFIG: /home/runner/.kube/velora-config
+        run: |
+          if [[ -f "$KUBECONFIG" ]]; then
+            kubectl --request-timeout=15s get nodes,pods,applications -A -o wide
+          fi
+
+  windows-wsl2:
+    name: Windows / WSL2 build and smoke
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: '2'
+          additional-packages: git make golang-go
+          use-cache: 'false'
+      - name: Build and test inside Ubuntu on WSL2
+        shell: wsl-bash {0}
+        run: |
+          uname -r | grep -qi 'microsoft.*wsl2'
+          # Like the README setup, run from the Linux filesystem, not /mnt/c.
+          checkout="$(mktemp -d "$HOME/velora-ci.XXXXXXXX")"
+          git -c safe.directory="$PWD" archive HEAD | tar -xf - -C "$checkout"
+          cd "$checkout"
+          for script in scripts/*.sh; do
+            test -x "$script"
+            bash -n "$script"
+          done
+          make help
+          export GOTOOLCHAIN=auto
+          (cd operator && go build ./cmd/...)
+          make test

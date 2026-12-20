@@ -1,0 +1,26 @@
+# Lets the Velora DAG factory discover DataPipelines. The scheduler parses the
+# DAG file to build DAGs; task pods parse it again before running a task.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: velora-airflow-pipeline-reader
+rules:
+  - apiGroups: ["velora.dev"]
+    resources: ["datapipelines"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: velora-airflow-pipeline-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: velora-airflow-pipeline-reader
+subjects:
+  - kind: ServiceAccount
+    name: airflow-scheduler
+    namespace: airflow
+  - kind: ServiceAccount
+    name: airflow-worker
+    namespace: airflow

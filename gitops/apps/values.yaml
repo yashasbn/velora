@@ -1,0 +1,4 @@
+# Git source for every Velora-owned manifest and values file.
+# scripts/install-argocd.sh sets these from GITHUB_REPO and VELORA_GIT_REVISION.
+repoURL: https://github.com/yashasbn/velora.git
+revision: main

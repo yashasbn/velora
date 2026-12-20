@@ -4,30 +4,19 @@ This document captures every error encountered during the initial bootstrap of V
 
 ---
 
+## First Steps
+
+1. Run `make preflight`. It checks the most common causes of failed installs and prints the fix for each.
+2. Run `make doctor`. It writes `velora-doctor-<timestamp>.txt` with node, pod, Argo CD, and Velora status plus recent logs (no secret values). Attach it when reporting a problem.
+
 ## Teardown / Stop Everything
 
-To cleanly destroy the cluster and reset to a clean state:
-
 ```bash
-# 1. Export the Go bin path so kind is found
-export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin
-
-# 2. Delete the kind cluster (removes all nodes, pods, namespaces)
-kind delete cluster --name velora
-
-# 3. Verify it's gone
-kind get clusters   # should output nothing
-docker ps           # velora-* containers should be gone
-
-# 4. Remove the generated kubeconfig
-rm -f ~/.kube/velora-config
-
-# 5. Clean up Terraform state
-cd /mnt/c/Projects/velora/infra/terraform
-rm -f terraform.tfstate terraform.tfstate.backup .terraform.lock.hcl
+make down                    # deletes the velora cluster, its kubeconfig, and Terraform state
+./scripts/clean-images.sh    # optional: also remove cached Velora images
 ```
 
-> **Note**: The project source code in `c:\Projects\velora` is untouched. Next time, just re-run `./scripts/bootstrap.sh`.
+Your source code and other clusters are untouched. Recreate the platform with `make up`.
 
 ---
 
@@ -266,7 +255,7 @@ Windows
 │              └── Docker Engine ◄─────────────────────────────┐
 │                                                               │
 └── Ubuntu (WSL2 distro)                                       │
-       ├── Go 1.22.5   (/usr/local/go/bin)                     │
+       ├── Go 1.26.12  (/usr/local/go/bin)                     │
        ├── kubectl      (/snap/bin/kubectl)                     │
        ├── kind         ($HOME/go/bin/kind)  ─── creates ──► Docker containers
        ├── Terraform    (/snap/bin/terraform)                   │
@@ -325,8 +314,106 @@ Error response from daemon: Get "https://quay.io/v2/": net/http: TLS handshake t
 WSL2 running in standard NAT mode inherits dual-stack IPv4/IPv6 DNS records from the Windows host, but lacks a valid outbound IPv6 route. Go/Docker's Happy Eyeballs algorithm attempts the unroutable IPv6 addresses first, causing connection attempts to `quay.io` to hang until the client timeout triggers.
 
 **Fix**  
-`scripts/pull-images.sh` now automatically runs `ensure_quay_route` to disable unreachable IPv6 routes and pin a validated IPv4 endpoint for `quay.io`. You can also prevent this globally by enabling mirrored networking in `~/.wslconfig`:
+`scripts/pull-images.sh` reports registry failures without changing host DNS, IPv6, or Docker settings. Check the registry connection from your Docker environment, then rerun the pull. Where supported, WSL2 users can opt into mirrored networking in `%UserProfile%\.wslconfig`:
 ```ini
 [wsl2]
 networkingMode=mirrored
 ```
+
+---
+
+### ❌ Issue 12: Kind worker nodes fail to join (`kubeadm join` timeout)
+
+**Symptom**  
+`make up` / `create-cluster.sh` fails while joining `velora-worker`, and the node's kubelet log contains `Failed to create control group inotify object: Too many open files`.
+
+**Root Cause**  
+Each Kind node runs a full systemd and kubelet, and they share the kernel's inotify limits. Docker Desktop, Colima, and many Linux distributions default to `fs.inotify.max_user_instances=128`, which is too low for three nodes ([Kind known issue](https://kind.sigs.k8s.io/docs/user/known-issues/#pod-errors-due-to-too-many-open-files)).
+
+**Fix**  
+```bash
+make fix-inotify
+make down && make up
+```
+`make fix-inotify` sets `max_user_instances=512` and `max_user_watches=524288` in the kernel Docker uses. It resets when Docker or its VM restarts. To make it permanent:
+
+- **Linux / WSL2 with Docker Engine:** add `fs.inotify.max_user_instances=512` and `fs.inotify.max_user_watches=524288` to `/etc/sysctl.d/99-kind.conf`, then `sudo sysctl --system`.
+- **Colima:** add the `sysctl -w` commands to a `provision` script in `~/.colima/default/colima.yaml`.
+- **Docker Desktop:** re-run `make fix-inotify` after restarting Docker Desktop.
+
+Alternatively, run a single-node cluster: `TF_VAR_worker_count=0 make up`.
+
+---
+
+### ❌ Issue 13: Argo CD apps stay `Unknown` / `ComparisonError ... connection refused`
+
+**Symptom**  
+`kubectl -n argocd get applications` shows `Unknown` or `OutOfSync` for a long time, and `argocd-repo-server` is in `CrashLoopBackOff` with liveness-probe timeouts.
+
+**Root Cause**  
+The Docker VM is CPU-starved. This usually happens when other clusters or Compose stacks are running at the same time. `make preflight` warns when the load average is above twice the CPU count.
+
+**Fix**  
+Stop other clusters/containers (`docker ps`, `kind get clusters`) or give Docker more CPUs. Velora's Argo CD values already use longer probe timeouts; once load drops, the pods recover without intervention.
+
+---
+
+### ❌ Issue 14: `Revision '<branch>' was not found` from `install-argocd.sh`
+
+**Root Cause**  
+Argo CD deploys from GitHub, not from your local files. The branch or tag in `VELORA_GIT_REVISION` (default `main`) does not exist in `GITHUB_REPO`.
+
+**Fix**  
+Push the branch first, or set `VELORA_GIT_REVISION` to one that exists. Local edits to `gitops/` or `helm/` only take effect after they are pushed.
+
+---
+
+### ❌ Issue 15: `ErrImageNeverPull` for the operator, summarizer, or trigger pods
+
+**Root Cause**  
+Velora's own images are built locally and are not pulled from a registry. They are missing from the Kind nodes, usually because the cluster was recreated without rebuilding them.
+
+**Fix**  
+```bash
+make images
+```
+
+---
+
+### ❌ Issue 16: `make e2e` fails
+
+| Message | Cause | Fix |
+|---------|-------|-----|
+| `Airflow did not load DAG ...` | The scheduler has not parsed the Velora DAG file, or cannot list `DataPipeline` objects | `kubectl -n airflow logs deploy/airflow-scheduler -c scheduler`; confirm the `airflow` Argo CD app is Synced (it applies `gitops/apps/airflow/manifests`) |
+| `Trigger job ... did not complete` | Wrong Airflow credentials or URL in the pipeline namespace | Re-run `./scripts/setup-pipeline-namespace.sh default analytics-warehouse events-warehouse` |
+| `run ... ended in state 'failed'` for `daily-sales-etl` | The task pod could not reach Postgres or MinIO, or the image could not start | `kubectl get datapipeline daily-sales-etl -o jsonpath='{.status.failureSummary}'`, then `make samples` |
+| `Timed out ... waiting for ... run` | The cluster is too slow to schedule the task pod | See Issue 13; raise the timeout with `E2E_RUN_TIMEOUT=1800 make e2e` |
+| `Summarizer did not write a failureSummary` | The summarizer is not running or cannot reach Airflow | `kubectl -n velora-system logs deploy/velora-summarizer` |
+| `failureSummary does not mention the real error` (summary says `Could not read served logs`) | Airflow cannot upload task logs to MinIO, so the log is lost when the task pod is deleted | See Issue 18 |
+
+---
+
+### ❌ Issue 17: Very slow builds or file operations on Windows
+
+**Root Cause**  
+The repository is cloned under `/mnt/c/...`, so every file access crosses the Windows/Linux boundary.
+
+**Fix**  
+Clone inside the WSL2 filesystem (for example `~/velora`) and run all commands from the Ubuntu terminal.
+
+---
+
+### ❌ Issue 18: Airflow task logs show `Could not read served logs` / clusters installed before remote logging
+
+**Root Cause**  
+Each Airflow task runs in a pod that is deleted when it finishes, so its logs must be uploaded to `s3://velora-logs/airflow` in MinIO. This needs the `velora-airflow-logs` Secrets (created by `scripts/install-argocd.sh`) and the matching MinIO user (created by the MinIO chart). Clusters installed before this change have neither, and still have the MinIO chart's default `console` admin user with a publicly known password.
+
+**Fix**
+```bash
+VELORA_GIT_REVISION=<your-branch> ./scripts/install-argocd.sh   # creates the Secrets; Argo CD then creates the MinIO user
+kubectl -n argocd annotate application minio argocd.argoproj.io/refresh=hard --overwrite
+kubectl -n airflow rollout restart deploy/airflow-webserver deploy/airflow-scheduler
+# Remove the old default admin user
+kubectl -n minio exec deploy/minio -- sh -c 'export MC_CONFIG_DIR=$(mktemp -d); mc alias set l http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; mc admin user remove l console'
+```
+Alternatively, recreate the cluster with `make down && make up`.

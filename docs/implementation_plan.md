@@ -30,10 +30,11 @@ newgrp docker
 ### 3. Install Tooling Inside WSL2
 Run these commands inside your WSL2 Ubuntu terminal:
 
-#### Go 1.22+
+#### Go 1.26.12+
+Install the Linux archive for your WSL2 architecture from [go.dev/dl](https://go.dev/dl/). For example, on x86-64:
 ```bash
-curl -LO https://go.dev/dl/go1.22.5.linux-amd64.tar.gz
-sudo tar -C /usr/local -xzf go1.22.5.linux-amd64.tar.gz
+curl -LO https://go.dev/dl/go1.26.12.linux-amd64.tar.gz
+sudo tar -C /usr/local -xzf go1.26.12.linux-amd64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
 echo 'export PATH=$PATH:$(go env GOPATH)/bin' >> ~/.bashrc
 source ~/.bashrc
@@ -84,7 +85,7 @@ This keeps line endings as `LF` (not Windows `CRLF`), preventing scripts from br
 Run these commands inside WSL2 to verify everything is correctly configured before running the bootstrap script:
 ```bash
 docker ps          # Should output container list (Docker daemon integration working)
-go version         # Should be go1.22+
+go version         # Should be go1.26.12 or newer
 kubectl version --client
 kind version
 terraform version

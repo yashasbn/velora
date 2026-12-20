@@ -5,6 +5,12 @@
 #
 # Usage:
 #   ./scripts/install-argocd.sh
+#
+# Environment:
+#   GITHUB_REPO          Git repository Argo CD syncs from
+#                        (default: https://github.com/yashasbn/velora.git)
+#   VELORA_GIT_REVISION  Branch, tag, or commit SHA to deploy (default: main).
+#                        It must already be pushed to GITHUB_REPO.
 # =============================================================================
 set -euo pipefail
 
@@ -22,25 +28,27 @@ fatal()   { echo -e "${RED}[FAIL]${NC}  $*"; exit 1; }
 ARGOCD_NAMESPACE="argocd"
 ARGOCD_CHART_VERSION="${ARGOCD_CHART_VERSION:-10.2.2}"
 GITHUB_REPO="${GITHUB_REPO:-https://github.com/yashasbn/velora.git}"
+VELORA_GIT_REVISION="${VELORA_GIT_REVISION:-main}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Pre-flight check
 command -v kubectl &>/dev/null || fatal "'kubectl' not found in PATH."
 command -v helm &>/dev/null || fatal "'helm' not found in PATH."
+[[ "$GITHUB_REPO" =~ ^https://[A-Za-z0-9._/-]+$ ]] || fatal "GITHUB_REPO must be an https:// Git URL."
+[[ "$VELORA_GIT_REVISION" =~ ^[A-Za-z0-9._/-]+$ ]] || fatal "VELORA_GIT_REVISION contains unsupported characters."
 kubectl cluster-info &>/dev/null || fatal "Kubernetes cluster is not reachable. Ensure Kind cluster is running."
 
 info "Installing ArgoCD (chart v${ARGOCD_CHART_VERSION})..."
-helm repo add argo https://argoproj.github.io/argo-helm 2>/dev/null || true
-helm repo update argo
 
-# Pre-download chart to local cache so helm install never hits the network at runtime.
-# Avoids WSL2 GitHub CDN timeout (same root cause as quay.io IPv6 black hole).
-CHART_CACHE_DIR="${HOME}/.cache/helm/repository"
+# Keep the chart archive in a project-specific cache independent of Helm's OS-specific paths.
+CHART_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/velora/charts"
+mkdir -p "$CHART_CACHE_DIR"
 CHART_FILE="${CHART_CACHE_DIR}/argo-cd-${ARGOCD_CHART_VERSION}.tgz"
 if [[ ! -f "$CHART_FILE" ]]; then
   info "Pre-fetching Helm chart argo-cd-${ARGOCD_CHART_VERSION} to local cache..."
-  helm pull argo/argo-cd --version "$ARGOCD_CHART_VERSION" --destination "$CHART_CACHE_DIR"
+  helm pull argo-cd --repo https://argoproj.github.io/argo-helm \
+    --version "$ARGOCD_CHART_VERSION" --destination "$CHART_CACHE_DIR"
   success "Chart cached at ${CHART_FILE}"
 else
   success "Chart already cached at ${CHART_FILE}"
@@ -48,6 +56,25 @@ fi
 
 kubectl apply -f "$REPO_ROOT/gitops/argocd/install/namespace.yaml"
 kubectl apply -f "$REPO_ROOT/gitops/argocd/install/repo-secret.yaml"
+
+# Airflow remote-logging credentials: one random password shared by the MinIO
+# user (created by the MinIO chart) and the Airflow connection. Created before
+# Argo CD syncs because both charts reference the Secrets; reused on re-runs.
+for ns in airflow minio; do
+  kubectl get namespace "$ns" &>/dev/null || kubectl create namespace "$ns" >/dev/null
+done
+LOGS_PASSWORD="$(kubectl -n minio get secret velora-airflow-logs -o 'jsonpath={.data.secret-key}' 2>/dev/null | base64 --decode 2>/dev/null || true)"
+[[ -n "$LOGS_PASSWORD" ]] || LOGS_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+LOGS_CONNECTION="{\"conn_type\":\"aws\",\"login\":\"velora-airflow-logs\",\"password\":\"${LOGS_PASSWORD}\",\"extra\":{\"endpoint_url\":\"http://minio.minio.svc.cluster.local:9000\",\"region_name\":\"us-east-1\"}}"
+LOGS_TMP="$(mktemp -d)"; chmod 700 "$LOGS_TMP"
+printf '%s' "$LOGS_PASSWORD" > "$LOGS_TMP/secret-key"
+printf '%s' "$LOGS_CONNECTION" > "$LOGS_TMP/connection"
+kubectl -n minio create secret generic velora-airflow-logs --from-file="$LOGS_TMP/secret-key" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n airflow create secret generic velora-airflow-logs --from-file="$LOGS_TMP/connection" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+rm -rf "$LOGS_TMP"
+success "Airflow remote-logging credentials ready."
 
 # Pre-apply monitoring TLS secret and Grafana dashboard ConfigMap
 kubectl create namespace monitoring 2>/dev/null || true
@@ -80,14 +107,21 @@ info "Registering GitHub repo with ArgoCD..."
 kubectl wait --for=condition=available deployment/argocd-server \
   -n "$ARGOCD_NAMESPACE" --timeout=180s
 
-APP_OF_APPS="$REPO_ROOT/gitops/argocd/apps/velora-app-of-apps.yaml"
-if grep -q "YOUR_USERNAME" "$APP_OF_APPS"; then
-  warn "App-of-Apps still has YOUR_USERNAME placeholder."
-  warn "Replace it with your GitHub username first, then re-run this script."
-else
-  kubectl apply -f "$APP_OF_APPS"
-  success "App-of-Apps applied — ArgoCD will now sync all workloads."
+# Argo CD deploys from the remote, so an unpushed branch would sync nothing.
+if [[ ! "$VELORA_GIT_REVISION" =~ ^[0-9a-f]{40}$ ]] && command -v git &>/dev/null; then
+  if git ls-remote --exit-code "$GITHUB_REPO" "refs/heads/$VELORA_GIT_REVISION" "refs/tags/$VELORA_GIT_REVISION" &>/dev/null; then
+    success "Revision '${VELORA_GIT_REVISION}' found in ${GITHUB_REPO}."
+  else
+    fatal "Revision '${VELORA_GIT_REVISION}' was not found in ${GITHUB_REPO}. Push it first or set VELORA_GIT_REVISION."
+  fi
 fi
+
+APP_OF_APPS="$REPO_ROOT/gitops/argocd/apps/velora-app-of-apps.yaml"
+sed -e "s#repoURL: .*#repoURL: ${GITHUB_REPO}#" \
+    -e "s#targetRevision: .*#targetRevision: ${VELORA_GIT_REVISION}#" \
+    -e "s#revision: .*#revision: ${VELORA_GIT_REVISION}#" \
+    "$APP_OF_APPS" | kubectl apply -f -
+success "App-of-Apps applied for ${GITHUB_REPO}@${VELORA_GIT_REVISION} — ArgoCD will now sync all workloads."
 
 # Credentials & Access Info
 echo ""

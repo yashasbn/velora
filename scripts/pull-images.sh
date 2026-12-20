@@ -4,9 +4,6 @@
 # Downloads and caches all required Velora container images on the Docker host.
 # Run this once upfront to guarantee fast, zero-failure deployments.
 #
-# Requires: Docker daemon configured with mirror.gcr.io in daemon.json
-#   (see scripts/fix-docker.sh or run this script — it auto-configures)
-#
 # Usage:
 #   ./scripts/pull-images.sh
 # =============================================================================
@@ -22,54 +19,6 @@ info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
 success() { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 fatal()   { echo -e "${RED}[FAIL]${NC}  $*"; exit 1; }
-
-# ---------------------------------------------------------------------------
-# Auto-configure Docker Hub mirror if not already set
-# ---------------------------------------------------------------------------
-ensure_mirror() {
-  if docker info 2>/dev/null | grep -q 'mirror.gcr.io'; then
-    return 0
-  fi
-
-  info "Configuring Docker Hub mirror (mirror.gcr.io) for reliable pulls..."
-  local cfg="/etc/docker/daemon.json"
-  if [ -f "$cfg" ]; then
-    # Merge mirror into existing config
-    python3 -c "
-import json, sys
-with open('$cfg') as f: c = json.load(f)
-c['registry-mirrors'] = ['https://mirror.gcr.io']
-c.setdefault('features', {})['containerd-snapshotter'] = False
-c['mtu'] = c.get('mtu', 1492)
-with open('$cfg', 'w') as f: json.dump(c, f, indent=2); f.write('\n')
-"
-  else
-    echo '{"mtu":1492,"features":{"containerd-snapshotter":false},"registry-mirrors":["https://mirror.gcr.io"]}' \
-      | python3 -m json.tool > "$cfg"
-  fi
-
-  systemctl restart docker
-  sleep 2
-  success "Docker Hub mirror configured and daemon restarted."
-}
-
-# ---------------------------------------------------------------------------
-# Ensure quay.io connectivity (handles WSL2 unroutable IPv6 / MTU issues)
-# ---------------------------------------------------------------------------
-ensure_quay_route() {
-  if ! curl -s --connect-timeout 4 -o /dev/null -w "%{http_code}" https://quay.io/v2/ 2>/dev/null | grep -q "401"; then
-    info "Detected quay.io timeout (WSL2 IPv6/MTU route bug). Auto-configuring reliable endpoint..."
-    if [ "$(id -u)" -eq 0 ]; then
-      sysctl -w net.ipv6.conf.all.disable_ipv6=1 -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
-      grep -q 'quay.io' /etc/hosts || echo '34.233.240.53 quay.io' >> /etc/hosts
-    else
-      sudo bash -c "sysctl -w net.ipv6.conf.all.disable_ipv6=1 -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true; grep -q 'quay.io' /etc/hosts || echo '34.233.240.53 quay.io' >> /etc/hosts" 2>/dev/null || true
-    fi
-  fi
-}
-
-ensure_quay_route
-
 
 # ---------------------------------------------------------------------------
 # Image list
