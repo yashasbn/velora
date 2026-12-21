@@ -36,47 +36,31 @@ Applying this single file handles bucket provisioning, configuration propagation
 ## Architecture
 
 ```mermaid
-graph TD
-    %% Define styles/colors
-    classDef git fill:#F05032,stroke:#333,stroke-width:2px,color:#fff;
-    classDef k8s fill:#326CE5,stroke:#333,stroke-width:2px,color:#fff;
-    classDef operator fill:#00ADD8,stroke:#333,stroke-width:2px,color:#fff;
-    classDef workload fill:#F5A623,stroke:#333,stroke-width:2px,color:#fff;
-    classDef obs fill:#E6522C,stroke:#333,stroke-width:2px,color:#fff;
+flowchart LR
+    User["User"] -->|make up| Terraform["Terraform"]
+    Git["Git repository"] -->|sync platform configuration| Argo["Argo CD"]
+    User -->|apply pipeline| Pipeline["DataPipeline resource"]
 
-    %% Nodes
-    GitPush["Git Push"] --> Github["GitHub Repository"]:::git
-    Github --> ArgoCD["ArgoCD Sync"]:::git
-    ArgoCD --> K8sAPI["Kubernetes API Server"]:::k8s
-    K8sAPI --> CRD["DataPipeline CRD"]:::k8s
-    CRD --> Operator["Velora Operator"]:::operator
-
-    subgraph Provisioning ["Platform Reconciliation (Operator Loop)"]
-        Operator --> MinIO["MinIO Buckets"]:::workload
-        Operator --> Config["ConfigMaps / Secrets"]:::workload
-        Operator --> Cron["CronJob / Airflow REST API"]:::workload
+    subgraph Cluster["Kubernetes cluster"]
+        Terraform -->|provision Kind cluster| Argo
+        Argo --> Operator["Velora operator"]
+        Argo --> Airflow["Airflow"]
+        Argo --> MinIO["MinIO"]
+        Argo --> Monitoring["Prometheus and Grafana"]
+        Argo --> Summarizer["Failure summarizer"]
+        Pipeline -->|reconcile| Operator
+        Operator -->|ensure bucket| MinIO
+        Operator -->|create schedule| Cron["CronJob"]
+        Cron -->|trigger via REST API| Airflow
+        Airflow -->|start| Task["Pipeline task pod"]
+        Task -->|write CSV| MinIO
+        Operator -->|export metrics| Monitoring
+        Summarizer -->|write failure summary| Pipeline
     end
-
-    subgraph Runtime ["Pipeline Execution"]
-        Cron --> AirflowRun["Airflow Pipeline Run"]:::workload
-        Config --> AirflowRun
-        MinIO --> AirflowRun
-    end
-
-    subgraph Telemetry ["Observability Stack"]
-        Operator --> PromMetrics["Prometheus Metrics"]:::obs
-        AirflowRun --> PromMetrics
-        PromMetrics --> Grafana["Grafana Dashboard"]:::obs
-        PromMetrics --> Alertmanager["Alertmanager Alerts"]:::obs
-    end
-
-    subgraph AI ["AI Root Cause Analysis"]
-        AirflowRun -- "On Failure" --> FailureSvc["Failure Summarizer Service"]:::obs
-        FailureSvc --> LLM["LLM (Gemini / Ollama)"]
-        LLM --> UpdateStatus["Update status.failureSummary"]:::k8s
-        UpdateStatus --> CRD
-    end
+    Source["PostgreSQL source"] -->|read SQL results| Task
 ```
+
+For the execution and failure-analysis flows, see [Architecture & Design Decisions](docs/architecture.md).
 
 ---
 

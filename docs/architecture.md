@@ -4,57 +4,93 @@ This document outlines the architectural blueprints, components, workflows, and 
 
 ---
 
-## Architecture Diagram
+## Platform architecture
 
 ```mermaid
-graph TD
-    %% Define styles/colors
-    classDef git fill:#F05032,stroke:#333,stroke-width:2px,color:#fff;
-    classDef k8s fill:#326CE5,stroke:#333,stroke-width:2px,color:#fff;
-    classDef operator fill:#00ADD8,stroke:#333,stroke-width:2px,color:#fff;
-    classDef workload fill:#F5A623,stroke:#333,stroke-width:2px,color:#fff;
-    classDef obs fill:#E6522C,stroke:#333,stroke-width:2px,color:#fff;
+flowchart TB
+    User["User"] -->|make up| Terraform["Terraform"]
+    Git["Git repository"] -->|platform configuration| Argo["Argo CD"]
+    User -->|kubectl apply| DP["DataPipeline resource"]
+    Git -.->|optional pipeline manifests| Argo
 
-    %% Nodes
-    GitPush["Git Push"] --> Github["GitHub Repository"]:::git
-    Github --> ArgoCD["ArgoCD Sync"]:::git
-    ArgoCD --> K8sAPI["Kubernetes API Server"]:::k8s
-    K8sAPI --> CRD["DataPipeline CRD"]:::k8s
-    CRD --> Operator["Velora Operator"]:::operator
-
-    subgraph Provisioning ["Platform Reconciliation (Operator Loop)"]
-        Operator --> MinIO["MinIO Buckets"]:::workload
-        Operator --> Config["ConfigMaps / Secrets"]:::workload
-        Operator --> Cron["CronJob / Airflow REST API"]:::workload
+    subgraph K8s["Kubernetes: Kind by default"]
+        Terraform -->|create cluster| Argo
+        Argo -->|deploy| Operator["Velora operator"]
+        Argo -->|deploy| Airflow["Airflow"]
+        Argo -->|deploy| MinIO["MinIO"]
+        Argo -->|deploy| Summarizer["Failure summarizer"]
+        Argo -->|deploy| Prom["Prometheus"]
+        Prom --> Grafana["Grafana"]
+        Operator -->|metrics| Prom
+        DP -->|reconcile| Operator
+        Operator -->|ensure bucket| MinIO
+        Operator -->|create or update| Config["Pipeline ConfigMap"]
+        Operator -->|create or update| Cron["CronJob"]
+        Cron -->|dag-trigger REST request| Airflow
+        DP -->|discover pipelines| Airflow
+        Airflow -->|launch| Task["Pipeline task pod"]
+        Secret["Source and MinIO Secrets"] -->|mount| Task
+        Transform["SQL transform ConfigMap"] -->|mount| Task
+        Task -->|CSV output| MinIO
+        Airflow -->|remote task logs| MinIO
+        Operator -->|observe run status| Airflow
+        Summarizer -->|read failed task logs| Airflow
+        Summarizer -->|write failure summary| DP
     end
+    Source["PostgreSQL source"] -->|read-only SQL query| Task
+    Summarizer -.->|optional| LLM["Gemini or Ollama"]
+```
 
-    subgraph Runtime ["Pipeline Execution"]
-        Cron --> AirflowRun["Airflow Pipeline Run"]:::workload
-        Config --> AirflowRun
-        MinIO --> AirflowRun
+The operator-generated pipeline ConfigMap records pipeline configuration. The task pod separately mounts the SQL transform ConfigMap and existing source and MinIO writer Secrets. Airflow's DAG factory discovers `DataPipeline` resources and creates one DAG per pipeline.
+
+## Pipeline execution and failure analysis
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant K as Kubernetes API
+    participant O as Velora operator
+    participant C as CronJob / dag-trigger
+    participant A as Airflow
+    participant T as Task pod
+    participant P as PostgreSQL
+    participant M as MinIO
+    participant S as Failure summarizer
+
+    User->>K: Apply DataPipeline and its dependencies
+    O->>K: Reconcile pipeline ConfigMap and CronJob
+    O->>M: Ensure destination bucket exists
+    A->>K: Discover DataPipeline and create its DAG
+    C->>A: Trigger DAG run through REST API
+    A->>T: Start transform task pod
+    T->>P: Execute read-only SQL
+    alt Successful run
+        T->>M: Write CSV output
+    else Failed run
+        T-->>A: Report task failure and logs
     end
-
-    subgraph Telemetry ["Observability Stack"]
-        Operator --> PromMetrics["Prometheus Metrics"]:::obs
-        AirflowRun --> PromMetrics
-        PromMetrics --> Grafana["Grafana Dashboard"]:::obs
-        PromMetrics --> Alertmanager["Alertmanager Alerts"]:::obs
-    end
-
-    subgraph AI ["AI Root Cause Analysis"]
-        AirflowRun -- "On Failure" --> FailureSvc["Failure Summarizer Service"]:::obs
-        FailureSvc --> LLM["LLM (Gemini / Ollama)"]
-        LLM --> UpdateStatus["Update status.failureSummary"]:::k8s
-        UpdateStatus --> CRD
+    A->>M: Store remote task logs
+    O->>A: Poll latest DAG run state
+    O->>K: Update DataPipeline status
+    opt Failed pipeline
+        S->>K: Find failed pipeline without a summary
+        alt Airflow run failed
+            S->>A: Fetch failed task logs
+        else Reconciliation failed
+            S->>K: Read condition error
+        end
+        S->>K: Write status.failureSummary
     end
 ```
+
+By default, the summarizer uses offline analysis; Gemini and Ollama are optional providers. The bundled example task supports PostgreSQL sources, SQL transforms, and MinIO destinations.
 
 ---
 
 ## Core Components
 
 1. **GitHub & ArgoCD (GitOps Engine)**:
-   The declarative configuration (the `DataPipeline` Custom Resource) resides in a Git repository. ArgoCD continuously monitors Git and applies the configuration state to the cluster.
+   Argo CD monitors the configured Git revision and applies the platform configuration. Users can apply `DataPipeline` resources directly or manage them through GitOps.
 2. **Velora Custom Operator**:
    A Kubernetes controller built using Go and the `kubebuilder` framework. It reconciles the state of `DataPipeline` resources by ensuring dependencies (like MinIO buckets) are provisioned, and launching the required cron schedules.
 3. **Apache Airflow**:
@@ -72,7 +108,7 @@ graph TD
 
 ### 1. Programmatic Airflow Triggering vs. Shared Volume DAG Files
 *   **The Anti-pattern**: In standard deployments, developers mount a shared filesystem (like NFS, EFS, or Git-Sync sidecars) to sync Python DAG files into Airflow's DAG folder. This introduces volume locking issues, replication delays, and execution drifts.
-*   **Velora's Design**: Velora exposes a single wrapper DAG that acts as an execution shell. The operator reconciles pipeline-specific configurations as ConfigMaps. The scheduled CronJob invokes Airflow's REST API to trigger a DAG run containing the runtime ConfigMap context.
+*   **Velora's Design**: A DAG factory discovers `DataPipeline` resources and creates a DAG for each pipeline. The operator reconciles a pipeline ConfigMap and a scheduled CronJob. The CronJob invokes Airflow's REST API, and the task pod mounts the referenced SQL transform and Secrets.
 *   **Tradeoff**: This requires the operator/CronJob to authenticate with Airflow, but significantly improves operational decoupling and scaling.
 
 ### 2. Decoupled AI Failure Summarizer
